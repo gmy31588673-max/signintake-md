@@ -1,4 +1,4 @@
-/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4.1 Release) */
+/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4.2 Release) */
 
 :root {
   --bg-page: #f3f6f9;
@@ -496,7 +496,7 @@ input[type="text"] {
   font-weight: 600;
 }
 
-/* v1.4.1 Live WebRTC Dual-Entry, Multi-Clip Selector & Handshake Strip */
+/* v1.4.2 Live WebRTC Dual-Entry, Multi-Clip Selector, Handshake Strip & Event Log */
 .live-mode-split {
   display: grid;
   grid-template-columns: 1fr 1.2fr;
@@ -629,6 +629,45 @@ input[type="text"] {
   font-size: 0.85rem;
   font-weight: 600;
   color: var(--ink-secondary);
+}
+
+.webrtc-diag-panel {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.webrtc-diag-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.webrtc-diag-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.webrtc-diag-log {
+  margin: 0;
+  max-height: 155px;
+  overflow-y: auto;
+  background: #0f212c;
+  color: #d9edf7;
+  border-radius: 5px;
+  padding: 8px 10px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.77rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .loopback-notice-banner {
