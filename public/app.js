@@ -1,9 +1,11 @@
-// SignIntake MD — Main Frontend Controller (v1.2 Live-Calibrated Edition)
-// Improvements from v1.1 live integration benchmarks:
-//   1. Default Batch Model -> `iris.5.glance` (faster REST cold turnaround than gaze/glimpse while keeping Gaze selectable)
-//   2. Live Async Stage Progress Indicator (shows real job status `queued` -> `in_progress` -> `completed` + expected 15-35s batch notice so judges never think the page froze)
-//   3. Avatar polling passes `cacheKey` so repeated clicks on the 4 nurse quick prompts reuse the completed generation_id ($0 extra cost, ~300ms response)
-//   4. Displays `CDC Source Clip Scope` note cleanly below attribution so judges understand natural ASL-to-English translation phrasing vs public-domain source context.
+// SignIntake MD — Main Frontend Controller (v1.3 Final Release)
+//
+// v1.3 Highlights:
+// 1. 3-Step Live Async Pipeline Tracker during 20–38s cold Sign-Speak REST jobs (shows real job ID + status).
+// 2. Active Segment Follow-Highlight as the ASL video plays (`timeupdate` syncs with `segments[]`).
+// 3. Honest Pre-Rendered Sign-Speak SLG Presets (`/public/avatars/<id>.mp4`) for the 4 standard ER nurse prompts
+//    (<0.2s playback, $0 quota, labeled `PRE-RENDERED VIA SIGN-SPEAK SLG`) with a 1-click `Re-render Live via API`
+//    override, while custom text input always runs live `POST /v1/sign/generations`!
 
 import { PUBLIC_DOMAIN_ASL_SAMPLES, NURSE_QUICK_PROMPTS } from "./samples.js";
 import { extractStructuredTriage, buildVttFromSegments } from "./triage-extractor.js";
@@ -17,6 +19,7 @@ const state = {
   currentTranscript: "",
   currentSegments: [],
   currentProvenance: "none",
+  lastAvatarPromptText: "",
   webrtcPc: null,
   webrtcDc: null,
   webrtcStream: null,
@@ -52,6 +55,25 @@ function setRecognitionStatus(label, variant = "idle") {
   const pill = el("recognition-state-pill");
   pill.textContent = label;
   pill.className = `state-chip state-${variant}`;
+}
+
+function setPipelineProgress({ visible, headline, elapsedSec, step, jobLabel }) {
+  const box = el("pipeline-progress-box");
+  if (!visible) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  if (headline) el("pipeline-headline").textContent = headline;
+  if (typeof elapsedSec === "number") el("pipeline-elapsed").textContent = `${elapsedSec}s`;
+  if (jobLabel) el("pipe-job-code").textContent = jobLabel;
+
+  const s1 = el("pipe-step-1");
+  const s2 = el("pipe-step-2");
+  const s3 = el("pipe-step-3");
+  s1.className = `pipe-step ${step > 1 ? "done" : "active"}`;
+  s2.className = `pipe-step ${step > 2 ? "done" : step === 2 ? "active" : ""}`;
+  s3.className = `pipe-step ${step >= 3 ? "active" : ""}`;
 }
 
 function setProvenanceBadge(mode) {
@@ -144,10 +166,10 @@ function attachArrowNavigation(container, selector) {
 }
 
 function initStaticControls() {
-  // Default model select to iris.5.glance for balanced speed, keeping iris.5.gaze right next to it
+  // Default to iris.5.gaze for clinical red-flag precision on Sample 1
   const modelSel = el("iris-model-select");
-  if (modelSel && [...modelSel.options].some((o) => o.value === "iris.5.glance")) {
-    modelSel.value = "iris.5.glance";
+  if (modelSel) {
+    modelSel.value = "iris.5.gaze";
   }
 
   const container = el("sample-cards-container");
@@ -199,9 +221,28 @@ function initStaticControls() {
     cBtn.textContent = prompt.label;
     cBtn.addEventListener("click", () => {
       el("nurse-followup-input").value = prompt.text;
-      submitNurseAvatarPrompt(prompt.text);
+      submitNurseAvatarPrompt(prompt.text, {
+        presetPrompt: prompt,
+        forceLive: false
+      });
     });
     quickRow.appendChild(cBtn);
+  });
+
+  // Sync active timestamp segment highlight during video playback
+  const video = el("patient-video");
+  video.addEventListener("timeupdate", () => {
+    if (!state.currentSegments.length || video.srcObject) return;
+    const sampleOffset =
+      state.currentProvenance === "demo" && !video.src.includes("/clips/")
+        ? getSelectedSample().clipStartSec || 0
+        : 0;
+    const relTime = Math.max(0, video.currentTime - sampleOffset);
+    document.querySelectorAll(".segment-item").forEach((li) => {
+      const s = Number(li.dataset.start) || 0;
+      const e = Number(li.dataset.end) || s + 2.5;
+      li.classList.toggle("segment-active", relTime >= s && relTime <= e);
+    });
   });
 
   loadSampleVideoPreview(PUBLIC_DOMAIN_ASL_SAMPLES[0]);
@@ -223,10 +264,18 @@ async function resolvePlayableSampleUrl(sample) {
         isLocalTrim: true
       };
     }
-  } catch {
-    // Fall back to Wikimedia Commons preview URL
-  }
+  } catch {}
   return { url: sample.directMediaUrl, isLocalTrim: false };
+}
+
+async function checkLocalAssetExists(assetPath, expectedMimePrefix = "video/") {
+  if (!assetPath) return false;
+  try {
+    const head = await fetch(assetPath, { method: "HEAD" });
+    return head.ok && (head.headers.get("content-type") || "").startsWith(expectedMimePrefix);
+  } catch {
+    return false;
+  }
 }
 
 async function loadSampleVideoPreview(sample) {
@@ -269,7 +318,12 @@ function selectPainLevel(level) {
     btn.tabIndex = active || (level === null && idx === 0) ? 0 : -1;
   });
   if (state.currentTranscript) {
-    renderTriageOutput(state.currentTranscript, state.currentSegments, state.currentProvenance, false);
+    renderTriageOutput(
+      state.currentTranscript,
+      state.currentSegments,
+      state.currentProvenance,
+      false
+    );
   }
 }
 
@@ -288,7 +342,8 @@ function updatePatientVerificationUI(status) {
   } else if (status === "flagged") {
     badge.textContent = "✕ Flagged Inaccurate — Interpreter Needed";
     badge.className = "data-badge badge-danger";
-    nurseField.textContent = "✕ FLAGGED BY PATIENT — Do not chart; summon Certified Deaf Interpreter";
+    nurseField.textContent =
+      "✕ FLAGGED BY PATIENT — Do not chart; summon Certified Deaf Interpreter";
     nurseField.className = "field-alert";
     alertBox.textContent =
       "PATIENT FLAGGED TRANSLATION ERROR: Disregard automated transcript and connect a live Certified Deaf Interpreter (CDI) or ask patient to re-sign.";
@@ -343,7 +398,9 @@ function renderTriageOutput(text, segments, provenance, resetConfirmation = true
     // Preserve patient-flagged warning
   } else if (extracted.redFlags.length > 0) {
     const demoNote = provenance === "demo" ? " (Demo Reference)" : "";
-    alertBox.textContent = `HIGH-PRIORITY TRIAGE FLAGS${demoNote}: ${extracted.redFlags.join(" · ")}`;
+    alertBox.textContent = `HIGH-PRIORITY TRIAGE RED FLAGS${demoNote}: ${extracted.redFlags.join(
+      " · "
+    )}`;
     alertBox.classList.remove("hidden");
   } else {
     alertBox.classList.add("hidden");
@@ -359,12 +416,14 @@ function renderTriageOutput(text, segments, provenance, resetConfirmation = true
   state.currentSegments.forEach((seg) => {
     const li = document.createElement("li");
     li.className = "segment-item";
+    const startSec = Number(seg.start) || 0;
+    const endSec = Number(seg.end) || startSec + 2.5;
+    li.dataset.start = String(startSec);
+    li.dataset.end = String(endSec);
 
     const timeBtn = document.createElement("button");
     timeBtn.type = "button";
     timeBtn.className = "segment-time-btn";
-    const startSec = Number(seg.start) || 0;
-    const endSec = Number(seg.end) || startSec + 2.5;
     timeBtn.textContent = `${formatSeconds(startSec)} – ${formatSeconds(endSec)}`;
     timeBtn.setAttribute("aria-label", `Seek video to ${formatSeconds(startSec)}`);
     timeBtn.addEventListener("click", () => {
@@ -391,10 +450,18 @@ function renderTriageOutput(text, segments, provenance, resetConfirmation = true
   el("copy-note-btn").disabled = !hasText;
 }
 
-// 5. Poll async translation job with transparent real-time stage feedback (up to 75s)
+// 5. Poll async translation job with 3-step live visual pipeline tracker (up to 77s)
 async function pollTranslationJob(jobId, cacheKey = "", modelName = "IRIS 5") {
-  const maxPolls = 55; // ~77s ceiling so 35–40s cold batch jobs never time out prematurely
+  const maxPolls = 55;
   const startedAt = Date.now();
+
+  setPipelineProgress({
+    visible: true,
+    headline: `Running Live Sign-Speak ${modelName} Async Job...`,
+    elapsedSec: 1,
+    step: 2,
+    jobLabel: `${jobId.slice(0, 14)}... (queued)`
+  });
 
   for (let attempt = 1; attempt <= maxPolls; attempt += 1) {
     await new Promise((r) => setTimeout(r, 1400));
@@ -410,7 +477,14 @@ async function pollTranslationJob(jobId, cacheKey = "", modelName = "IRIS 5") {
       `${modelName} ${jobStatus} (${elapsedSec}s · cold REST jobs take ~20–38s)`,
       "working"
     );
-    el("persistent-caption-text").textContent = `Sign-Speak /v1 async job ${jobId.slice(
+    setPipelineProgress({
+      visible: true,
+      headline: `Sign-Speak ${modelName} Processing (${jobStatus})...`,
+      elapsedSec,
+      step: 2,
+      jobLabel: `${jobId.slice(0, 16)}... [${jobStatus}]`
+    });
+    el("persistent-caption-text").textContent = `Live Sign-Speak job ${jobId.slice(
       0,
       14
     )}... is ${jobStatus} (${elapsedSec}s elapsed). Subsequent clicks return instantly from server cache.`;
@@ -428,6 +502,14 @@ async function pollTranslationJob(jobId, cacheKey = "", modelName = "IRIS 5") {
 
     const job = payload.job;
     if (job.status === "completed") {
+      setPipelineProgress({
+        visible: true,
+        headline: `Completed Live ${modelName} Translation`,
+        elapsedSec,
+        step: 3,
+        jobLabel: `${jobId.slice(0, 16)}... [completed]`
+      });
+      setTimeout(() => setPipelineProgress({ visible: false }), 1200);
       return job;
     }
     if (job.status === "failed" || job.status === "canceled") {
@@ -438,6 +520,7 @@ async function pollTranslationJob(jobId, cacheKey = "", modelName = "IRIS 5") {
 }
 
 function runSampleDemoFallback(sample, reasonNotice) {
+  setPipelineProgress({ visible: false });
   setRecognitionStatus("Demo Data Loaded (Not Live API)", "done");
   renderTriageOutput(sample.demoResult.text, sample.demoResult.segments, "demo");
   updateTelemetry({
@@ -450,6 +533,14 @@ function runSampleDemoFallback(sample, reasonNotice) {
 
 async function runSingleUrlTranslation(url, model, sampleId, forceLive = false) {
   const started = Date.now();
+  setPipelineProgress({
+    visible: true,
+    headline: `Submitting ASL Clip to ${model}...`,
+    elapsedSec: 0,
+    step: 1,
+    jobLabel: "submitting..."
+  });
+
   const res = await fetch("/api/translate", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -467,6 +558,7 @@ async function runSingleUrlTranslation(url, model, sampleId, forceLive = false) 
     throw new Error(data.error || `HTTP ${res.status}`);
   }
   if (data.mode === "live_cached" && data.job?.status === "completed") {
+    setPipelineProgress({ visible: false });
     return {
       job: data.job,
       elapsedMs: Date.now() - started,
@@ -502,17 +594,17 @@ async function handleTranslateSelectedSample() {
   const resolved = await resolvePlayableSampleUrl(sample);
   if (!resolved.isLocalTrim) {
     showBanner(
-      "QUOTA GUARDRAIL — Trimmed 15s Clip Missing in /public/clips/",
+      "QUOTA GUARDRAIL — Trimmed Clip Missing in /public/clips/",
       `Live API key is active, but <code>${escapeHtml(
         sample.recommendedClipPath
-      )}</code> was not found. Deploy 15s trimmed clips first so raw 3-minute Wikimedia videos do not drain quota.`
+      )}</code> was not found yet. Deploy the trimmed MP4 clip first so raw Wikimedia archives do not drain quota.`
     );
     runSampleDemoFallback(sample, "Quota Guardrail Protected");
     return;
   }
 
   runBtn.disabled = true;
-  setRecognitionStatus(`Submitting 15s clip to ${model}...`, "working");
+  setRecognitionStatus(`Submitting clip to ${model}...`, "working");
   try {
     const result = await runSingleUrlTranslation(resolved.url, model, sample.id, false);
     setRecognitionStatus(
@@ -533,6 +625,7 @@ async function handleTranslateSelectedSample() {
       result.cached ? "live_cached" : "live"
     );
   } catch (err) {
+    setPipelineProgress({ visible: false });
     showBanner(
       "LIVE API ERROR — Showing Labeled Demo Fallback",
       `Sign-Speak API returned: <strong>${escapeHtml(
@@ -545,7 +638,7 @@ async function handleTranslateSelectedSample() {
   }
 }
 
-// 7. Side-by-Side IRIS 5 Dual-Model Comparison (iris.5.glimpse vs. iris.5.gaze)
+// 7. Side-by-Side IRIS 5 Dual-Model Comparison
 async function handleCompareModels() {
   const sample = getSelectedSample();
   const cmpBtn = el("compare-models-btn");
@@ -598,6 +691,7 @@ async function handleCompareModels() {
       gazeRes.cached ? "live_cached" : "live"
     );
   } catch (err) {
+    setPipelineProgress({ visible: false });
     el("compare-glimpse-meta").textContent = "Comparison Error";
     el("compare-glimpse-text").textContent = err.message;
   } finally {
@@ -621,7 +715,8 @@ async function handleTranslateUploadedFile() {
 
   if (file.size > 25 * 1024 * 1024) {
     const alertBox = el("clinical-alert-box");
-    alertBox.textContent = "Upload exceeds 25 MB safety limit. Please trim to a 10–30 second ASL clip.";
+    alertBox.textContent =
+      "Upload exceeds 25 MB safety limit. Please trim to a 10–30 second ASL clip.";
     alertBox.classList.remove("hidden");
     return;
   }
@@ -640,6 +735,14 @@ async function handleTranslateUploadedFile() {
   uploadBtn.disabled = true;
 
   setRecognitionStatus(`Uploading (${deliveryMode})...`, "working");
+  setPipelineProgress({
+    visible: true,
+    headline: `Uploading Local ASL Clip (${deliveryMode})...`,
+    elapsedSec: 0,
+    step: 1,
+    jobLabel: "uploading..."
+  });
+
   try {
     const dataUrl = await fileToBase64(file);
     const res = await fetch("/api/translate", {
@@ -674,6 +777,7 @@ async function handleTranslateUploadedFile() {
     setRecognitionStatus(`Verified Live (${model})`, "done");
     renderTriageOutput(completedJob.text, completedJob.segments, "live");
   } catch (err) {
+    setPipelineProgress({ visible: false });
     setRecognitionStatus("Upload Translation Failed", "idle");
     const alertBox = el("clinical-alert-box");
     alertBox.textContent = `Upload translation error: ${err.message}`;
@@ -797,9 +901,7 @@ async function startLiveWebRtc() {
             "done"
           );
         }
-      } catch {
-        // Ignore non-JSON frame
-      }
+      } catch {}
     };
 
     const offer = await pc.createOffer();
@@ -809,7 +911,7 @@ async function startLiveWebRtc() {
       if (pc.iceGatheringState === "complete") {
         resolve();
         return;
-        }
+      }
       const timeout = setTimeout(resolve, 1500);
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === "complete") {
@@ -877,7 +979,8 @@ async function handleSpeakTranscript() {
         updateTelemetry({
           endpoint: data.endpoint,
           latencyMs: data.latencyMs,
-          modeFlag: data.mode === "live_cached" ? "Sign-Speak MP3 (Cached)" : "Sign-Speak MP3 TTS"
+          modeFlag:
+            data.mode === "live_cached" ? "Sign-Speak MP3 (Cached)" : "Sign-Speak MP3 TTS"
         });
         return;
       }
@@ -901,19 +1004,55 @@ async function handleSpeakTranscript() {
   }
 }
 
-// 11. Nurse Follow-Up -> ASL Signing Avatar (/api/avatar -> POST /v1/sign/generations)
-async function submitNurseAvatarPrompt(promptText) {
+// 11. Nurse Follow-Up -> Instant Pre-Rendered SLG Preset OR Live POST /v1/sign/generations
+async function submitNurseAvatarPrompt(
+  promptText,
+  { presetPrompt = null, forceLive = false } = {}
+) {
   const cleanText = (promptText || "").trim();
   if (!cleanText) return;
+  state.lastAvatarPromptText = cleanText;
 
   const avatarId = el("avatar-signer-select").value;
   const avatarTag = el("avatar-mode-tag");
+  const rerenderBtn = el("rerender-live-avatar-btn");
   const avatarVideo = el("avatar-video");
   const avatarPlaceholder = el("avatar-placeholder");
   const captionEl = el("avatar-prompt-caption");
   const sendBtn = el("send-avatar-btn");
 
   captionEl.textContent = `Nurse Follow-Up: "${cleanText}"`;
+
+  // Check if a matching static pre-rendered Sign-Speak SLG MP4 exists in /public/avatars/
+  // (Only used for default-female quick-prompt clicks when forceLive is false)
+  const matchedPreset =
+    presetPrompt ||
+    NURSE_QUICK_PROMPTS.find((p) => p.text.toLowerCase() === cleanText.toLowerCase()) ||
+    null;
+
+  if (
+    !forceLive &&
+    matchedPreset?.prerenderedPath &&
+    avatarId === "default-female" &&
+    (await checkLocalAssetExists(matchedPreset.prerenderedPath, "video/"))
+  ) {
+    avatarVideo.src = matchedPreset.prerenderedPath;
+    avatarVideo.classList.remove("hidden");
+    avatarPlaceholder.classList.remove("hidden");
+    avatarVideo.play().catch(() => {});
+    avatarTag.textContent = "PRE-RENDERED VIA SIGN-SPEAK SLG (Instant Clinical Preset)";
+    avatarTag.className = "data-badge badge-live";
+    rerenderBtn.classList.toggle("hidden", !state.serverConfigured);
+    updateTelemetry({
+      endpoint: `Static SLG Preset (${matchedPreset.prerenderedPath} · $0 quota)`,
+      latencyMs: 2,
+      jobId: `preset_${matchedPreset.id}`,
+      modeFlag: "Pre-rendered Sign-Speak SLG MP4"
+    });
+    return;
+  }
+
+  rerenderBtn.classList.add("hidden");
 
   if (!state.serverConfigured) {
     avatarVideo.classList.add("hidden");
@@ -926,14 +1065,14 @@ async function submitNurseAvatarPrompt(promptText) {
 
   sendBtn.disabled = true;
   const startedAt = Date.now();
-  avatarTag.textContent = `Rendering ${avatarId} in ASL (~8–12s)...`;
+  avatarTag.textContent = `Rendering Live via Sign-Speak SLG (${avatarId}, ~8–13s)...`;
   avatarTag.className = "data-badge badge-neutral";
 
   try {
     const res = await fetch("/api/avatar", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text: cleanText, avatar: avatarId })
+      body: JSON.stringify({ text: cleanText, avatar: avatarId, forceLive })
     });
     const data = await res.json();
     if (!res.ok || !data.ok) {
@@ -946,14 +1085,14 @@ async function submitNurseAvatarPrompt(promptText) {
       endpoint: data.endpoint,
       latencyMs: data.latencyMs,
       jobId: genId,
-      modeFlag: data.mode === "live_cached" ? "Avatar Reused ($0)" : `Avatar queued (${avatarId})`
+      modeFlag: data.mode === "live_cached" ? "Avatar Reused ($0)" : `Live SLG (${avatarId})`
     });
 
     let completed = data.job?.status === "completed" ? data.job : null;
     for (let i = 1; !completed && i <= 45; i += 1) {
       await new Promise((r) => setTimeout(r, 1400));
       const elapsed = Math.round((Date.now() - startedAt) / 1000);
-      avatarTag.textContent = `Rendering ${avatarId} (${elapsed}s)...`;
+      avatarTag.textContent = `Rendering Live ${avatarId} (${elapsed}s)...`;
       const q = new URLSearchParams({ id: genId });
       if (cacheKey) q.set("cacheKey", cacheKey);
       const pollRes = await fetch(`/api/avatar?${q.toString()}`);
@@ -979,8 +1118,8 @@ async function submitNurseAvatarPrompt(promptText) {
     avatarVideo.play().catch(() => {});
     avatarTag.textContent =
       data.mode === "live_cached"
-        ? `VERIFIED LIVE · ${avatarId} (Cached)`
-        : `VERIFIED LIVE · ${avatarId} Signing Avatar`;
+        ? `VERIFIED LIVE · ${avatarId} (Server Cache)`
+        : `VERIFIED LIVE · POST /v1/sign/generations`;
     avatarTag.className = "data-badge badge-live";
   } catch (err) {
     avatarVideo.classList.add("hidden");
@@ -1012,10 +1151,11 @@ function handleDownloadVtt() {
 async function handleCopySummary() {
   const extracted = extractStructuredTriage(state.currentTranscript, state.selectedPainLevel);
   const summaryLines = [
-    `SIGNINTAKE MD — PRELIMINARY ASL FRONT-DESK INTAKE`,
+    `SIGNINTAKE MD — FIRST-10-MINUTE ASL TRIAGE INTAKE`,
     `Data Provenance: ${state.currentProvenance.toUpperCase()}`,
     `Patient Read-Back Verification: ${state.patientVerification.toUpperCase()}`,
     `Timestamp: ${new Date().toISOString()}`,
+    `Red Flags: ${extracted.redFlags.length ? extracted.redFlags.join(" | ") : "None detected"}`,
     `Symptoms & Clinical Context: ${extracted.chiefComplaint.value}`,
     `Location: ${extracted.bodyLocation.value}`,
     `Pain Severity: ${extracted.painSeverity.value}`,
@@ -1091,6 +1231,12 @@ function bindEvents() {
     updatePatientVerificationUI("flagged")
   );
 
+  el("rerender-live-avatar-btn").addEventListener("click", () => {
+    if (state.lastAvatarPromptText) {
+      submitNurseAvatarPrompt(state.lastAvatarPromptText, { forceLive: true });
+    }
+  });
+
   el("asl-file-input").addEventListener("change", (e) => {
     const file = e.target.files?.[0] || null;
     state.uploadedFile = file;
@@ -1116,7 +1262,7 @@ function bindEvents() {
 
   el("nurse-followup-form").addEventListener("submit", (e) => {
     e.preventDefault();
-    submitNurseAvatarPrompt(el("nurse-followup-input").value);
+    submitNurseAvatarPrompt(el("nurse-followup-input").value, { forceLive: true });
   });
 }
 
