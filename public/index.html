@@ -3,10 +3,10 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>SignIntake MD — Bidirectional ASL Rapid Triage Workstation</title>
+  <title>SignIntake MD — First-10-Minute ASL Urgent &amp; ER Triage Bridge</title>
   <meta
     name="description"
-    content="Stateless bidirectional American Sign Language (ASL) urgent-care front-desk intake bridge powered by Sign-Speak IRIS 5 (/v1)."
+    content="End the clipboard barrier in urgent care: native-ASL rapid triage for the critical first ten minutes while a Certified Deaf Interpreter connects."
   />
   <link rel="stylesheet" href="/styles.css" />
 </head>
@@ -23,10 +23,10 @@
       <div>
         <div class="brand-title-row">
           <h1>SignIntake MD</h1>
-          <span class="clinical-pill">Stateless Pre-Interpreter Intake Bridge · Zero PHI Stored</span>
+          <span class="clinical-pill">First-10-Minute ASL Triage Bridge · Zero PHI Stored</span>
         </div>
         <p class="brand-tagline">
-          Immediate ASL-to-English &amp; Signing-Avatar front-desk triage while a Certified Deaf Interpreter is en route.
+          End the clipboard barrier in urgent care: native-ASL rapid triage for the critical first ten minutes while a Certified Deaf Interpreter connects.
         </p>
       </div>
     </div>
@@ -48,7 +48,7 @@
     </div>
   </header>
 
-  <!-- Demo / Degraded Mode Banner (Always prominent when live API key is absent or falls back) -->
+  <!-- Demo / Degraded Mode Banner -->
   <div id="mode-banner" class="mode-banner hidden" role="region" aria-label="Operating mode notice">
     <div class="mode-banner-inner">
       <strong id="mode-banner-title">DEMO MODE — Preset CDC Reference Data Active</strong>
@@ -83,7 +83,7 @@
       <div class="diag-cell">
         <span class="diag-label">Quota Guardrail &amp; Usage</span>
         <strong id="diag-quota-summary">$100 Credit · 10h / 30d Input Cap</strong>
-        <small id="diag-quota-detail">15–18s trimmed clips &amp; server cache protect quota</small>
+        <small id="diag-quota-detail">15–28s trimmed clips &amp; server cache protect quota</small>
       </div>
     </div>
   </section>
@@ -100,15 +100,15 @@
         <div class="model-picker-wrap">
           <label for="iris-model-select">IRIS 5 Model</label>
           <select id="iris-model-select" aria-label="Select Sign-Speak IRIS 5 recognition model">
-            <option value="iris.5.gaze" selected>iris.5.gaze (Highest Accuracy)</option>
-            <option value="iris.5.view">iris.5.view (Balanced Live)</option>
-            <option value="iris.5.glance">iris.5.glance (Fast Triage)</option>
+            <option value="iris.5.gaze" selected>iris.5.gaze (Highest Clinical Accuracy)</option>
+            <option value="iris.5.glance">iris.5.glance (Balanced Triage)</option>
+            <option value="iris.5.view">iris.5.view (Live Captioning)</option>
             <option value="iris.5.glimpse">iris.5.glimpse (Fastest Preview)</option>
           </select>
         </div>
       </div>
 
-      <!-- 3 Input Mode Tabs (Arrow-key & Tab accessible) -->
+      <!-- 3 Input Mode Tabs -->
       <div class="input-tabs" role="tablist" aria-label="ASL Input Source">
         <button
           type="button"
@@ -147,6 +147,9 @@
 
       <!-- Tab Pane 1: Built-in Public Domain Samples -->
       <div id="pane-samples" class="tab-pane" role="tabpanel" aria-labelledby="tab-samples">
+        <p class="phi-compliance-note">
+          <strong>HIPAA &amp; Consent Note:</strong> Real patient ASL recordings are protected health information (PHI); built-in benchmarks use U.S. CDC public-domain clinical ASL footage (17 U.S.C. § 105).
+        </p>
         <div id="sample-cards-container" class="sample-cards" role="radiogroup" aria-label="Choose a public-domain CDC ASL clip">
           <!-- Populated by app.js -->
         </div>
@@ -234,7 +237,7 @@
           </p>
         </div>
 
-        <!-- NEW DIFFERENTIATOR: Deaf Patient Safety Read-Back & Consent Gate -->
+        <!-- Deaf Patient Safety Read-Back & Consent Gate -->
         <div id="patient-confirm-box" class="patient-confirm-box hidden" role="region" aria-label="Patient translation confirmation">
           <div class="confirm-prompt-row">
             <strong>Patient Safety Check: Does this English translation accurately match what you signed?</strong>
@@ -255,7 +258,7 @@
         </p>
       </div>
 
-      <!-- Patient Visual Pain Rating Scale (0–10 Accessible Keyboard-Operable Buttons) -->
+      <!-- Patient Visual Pain Rating Scale -->
       <div class="pain-scale-card" aria-labelledby="pain-scale-heading">
         <div class="pain-header">
           <h3 id="pain-scale-heading">Patient Visual Pain Scale (Optional Tap · 0 = No Pain, 10 = Worst)</h3>
@@ -273,7 +276,12 @@
             <span class="role-eyebrow">NURSE → PATIENT IN ASL (POST /v1/sign/generations)</span>
             <h3 id="patient-avatar-heading">2. Nurse Follow-Up in American Sign Language</h3>
           </div>
-          <span id="avatar-mode-tag" class="data-badge badge-neutral">Awaiting Nurse Prompt</span>
+          <div class="avatar-header-right">
+            <span id="avatar-mode-tag" class="data-badge badge-neutral">Awaiting Nurse Prompt</span>
+            <button type="button" id="rerender-live-avatar-btn" class="btn-link hidden">
+              Re-render Live via API
+            </button>
+          </div>
         </div>
 
         <div id="avatar-output-area" class="avatar-stage">
@@ -286,7 +294,7 @@
           ></video>
           <div id="avatar-placeholder" class="avatar-placeholder">
             <p id="avatar-prompt-caption" class="avatar-large-caption">
-              When the nurse sends a follow-up question on the right, the ASL Signing Avatar video and large-print prompt appear here for the patient.
+              When the nurse taps a Quick Prompt or sends a custom question on the right, the Sign-Speak ASL Signing Avatar video and large-print caption appear here.
             </p>
           </div>
         </div>
@@ -303,10 +311,29 @@
         <span id="data-provenance-badge" class="data-badge badge-neutral">No Intake Run Yet</span>
       </div>
 
+      <!-- 3-Step Live Async Pipeline Progress Tracker (Visible during 20–38s cold Sign-Speak batch jobs) -->
+      <div id="pipeline-progress-box" class="pipeline-box hidden" role="status" aria-live="polite">
+        <div class="pipeline-title-row">
+          <strong id="pipeline-headline">Running Live Sign-Speak /v1 Async Translation...</strong>
+          <span id="pipeline-elapsed" class="pipeline-timer">0s</span>
+        </div>
+        <ol class="pipeline-steps">
+          <li id="pipe-step-1" class="pipe-step active">
+            <strong>Step 1 — Clip Ingested via Secure Proxy:</strong> Submitted to <code>POST /v1/sign/translations</code> (secret key isolated on server).
+          </li>
+          <li id="pipe-step-2" class="pipe-step">
+            <strong>Step 2 — Sign-Speak IRIS 5 GPU Decoding:</strong> Job <code id="pipe-job-code">queued</code> (~20–38s for uncached batch video; subsequent clicks hit 0s server cache).
+          </li>
+          <li id="pipe-step-3" class="pipe-step">
+            <strong>Step 3 — Negation-Aware Red-Flag Extraction:</strong> Aligning timestamps &amp; preparing patient read-back check.
+          </li>
+        </ol>
+      </div>
+
       <!-- Alert Banner for Red Flags, Patient Disagreement, or API Errors -->
       <div id="clinical-alert-box" class="alert-box hidden" role="alert"></div>
 
-      <!-- IRIS 5 Dual-Model Comparison Strip (Hidden until Compare Glimpse vs Gaze is clicked) -->
+      <!-- IRIS 5 Dual-Model Comparison Strip -->
       <div id="model-compare-card" class="compare-card hidden" role="region" aria-label="IRIS 5 Dual-Model Comparison">
         <div class="card-title-row">
           <h3>IRIS 5 Tier Comparison: Fast Glimpse vs. Clinical Gaze</h3>
@@ -326,7 +353,7 @@
         </div>
       </div>
 
-      <!-- Structured Triage Summary Card (Zero-Hallucination & Negation-Aware Extraction) -->
+      <!-- Structured Triage Summary Card -->
       <div class="triage-card" aria-labelledby="structured-triage-title">
         <div class="card-title-row">
           <h3 id="structured-triage-title">Preliminary Triage Intake Sheet</h3>
@@ -390,7 +417,7 @@
         </ul>
       </div>
 
-      <!-- Nurse Follow-up Composer -> Renders ASL Signing Avatar for Patient -->
+      <!-- Nurse Follow-up Composer -->
       <div class="followup-card" aria-labelledby="followup-heading">
         <div class="card-title-row">
           <h3 id="followup-heading">4. Reply to Patient in ASL (Signing Avatar)</h3>
@@ -411,17 +438,17 @@
 
         <form id="nurse-followup-form" class="followup-form">
           <label for="nurse-followup-input" class="sr-only">
-            Type a short clinical question or instruction to translate into an ASL Avatar video
+            Type a short clinical question or instruction to translate live into an ASL Avatar video
           </label>
           <input
             type="text"
             id="nurse-followup-input"
             maxlength="240"
-            placeholder="Type a short clinical question or instruction (max 240 chars)..."
+            placeholder="Type any custom clinical question to render live via POST /v1/sign/generations..."
             required
           />
           <button type="submit" id="send-avatar-btn" class="btn btn-primary">
-            3. Send in ASL
+            3. Send Live in ASL
           </button>
         </form>
       </div>
@@ -430,9 +457,7 @@
 
   <footer class="clinical-footer">
     <p>
-      <strong>Clinical Scope &amp; Interpreter Rights Notice:</strong> SignIntake MD is an immediate front-desk communication bridge built for
-      <em>The IRIS 5 Hackathon: Build with Sign-Speak</em> while awaiting a qualified medical interpreter—never a replacement for Certified Deaf Interpreters (CDIs) or clinical diagnosis.
-      Built-in ASL footage uses U.S. CDC public-domain health videos (17 U.S.C. § 105).
+      <strong>Clinical Scope &amp; ADA Interpreter Rights Notice:</strong> Masks block lip-reading and written clipboards delay care in pain—SignIntake MD bridges the critical first 10 minutes at triage while a Certified Deaf Interpreter (CDI) connects, and never replaces qualified medical interpreters or clinical diagnosis. Built-in ASL footage: U.S. CDC Public Domain (17 U.S.C. § 105).
     </p>
   </footer>
 

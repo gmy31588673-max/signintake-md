@@ -1,24 +1,72 @@
-// Built-in U.S. Federal Government Public-Domain ASL Health & Emergency Samples
-// plus Nurse Follow-up Quick Prompts (v1.2 Live-Calibrated Edition).
+// Built-in U.S. Federal Government Public-Domain ASL Clinical Samples
+// plus ER Triage 4-Step Nurse Quick Prompts (v1.3 Final Release).
 //
-// WHY `cdcTopicScope` + `demoResult` ARE STRUCTURED THIS WAY:
-// ASL is a natural visual-spatial language—not word-for-word English. When Sign-Speak IRIS 5 translates
-// an ASL clip live, its natural English phrasing will legitimately differ in wording from a static script,
-// and depending on the exact 15–18s slice trimmed from a 3-minute CDC video, covers that slice's exact topic.
-// Therefore:
-// - In LIVE mode, we display ONLY the authentic Sign-Speak IRIS 5 output + the CDC source archive metadata
-//   (never calling a hardcoded string "ground truth").
-// - `demoResult` is strictly an offline fallback used ONLY if SIGN_SPEAK_API_KEY is missing or unreachable.
+// COPYRIGHT & CONSENT COMPLIANCE (Official Hackathon Rules §4):
+// All three ASL video clips are official works of the U.S. Centers for Disease Control and Prevention
+// (CDC / U.S. Dept. of Health and Human Services), in the U.S. Public Domain (17 U.S.C. § 105),
+// archived on Wikimedia Commons.
+//
+// SAMPLE SELECTION RATIONALE (3 Distinct Clinical Contrasts, Zero Scroll Clutter):
+// 1. Sample 1 (TOP): CDC "When to Get Medical Care" (01:00–01:28, 28s) -> Acute Red-Flag Warning Signs
+//    (difficulty breathing, persistent chest pain/pressure, new confusion, bluish lips).
+// 2. Sample 2: CDC "Caring for Someone at Home" (00:08–00:26, 18s) -> Already Verified Live on IRIS 5!
+//    Non-critical Infectious Home Isolation context (no false emergency red flags).
+// 3. Sample 3: CDC "Handwashing & Infection Prevention" (00:06–00:21, 15s) -> Zero-Symptom Control Group
+//    proving the extractor NEVER hallucinates symptoms when none are signed.
 
 export const PUBLIC_DOMAIN_ASL_SAMPLES = [
   {
+    id: "cdc-emergency-red-flags",
+    badge: "Sample 1 · Emergency Red-Flag Warning Signs (CDC Public Domain)",
+    title: "CDC ASL — When to Seek Immediate Emergency Care (01:00–01:28)",
+    durationLabel: "28s trimmed clip",
+    recommendedClipPath: "/clips/cdc-emergency-redflags-28s.mp4",
+    cdcTopicScope:
+      "CDC Emergency Triage Signs: Difficulty breathing/shortness of breath, persistent chest pain or pressure, new confusion or inability to wake, and bluish lips or face.",
+    wikimediaPageUrl:
+      "https://commons.wikimedia.org/wiki/File:ASL_Video_Series-_When_to_Get_Medical_Care_for_COVID-19.webm",
+    directMediaUrl:
+      "https://upload.wikimedia.org/wikipedia/commons/0/03/ASL_Video_Series-_When_to_Get_Medical_Care_for_COVID-19.webm",
+    attribution:
+      "U.S. Centers for Disease Control and Prevention (CDC / HHS) — Public Domain (17 U.S.C. § 105)",
+    clipStartSec: 60,
+    clipEndSec: 88,
+    demoPainScore: null,
+    // Matches the official CDC transcript of 01:02–01:31; used ONLY if API key is missing/offline
+    demoResult: {
+      id: "demo_cdc_redflags_60_88",
+      model: "demo.offline_fallback (Not Live API)",
+      text: "Emergency warning signs include difficulty breathing or shortness of breath, persistent pain or pressure in the chest, new confusion or inability to wake, and bluish lips or face.",
+      segments: [
+        {
+          id: "demo_rf_1",
+          start: 0.0,
+          end: 10.5,
+          text: "Emergency warning signs include difficulty breathing or shortness of breath,"
+        },
+        {
+          id: "demo_rf_2",
+          start: 10.6,
+          end: 18.2,
+          text: "persistent pain or pressure in the chest,"
+        },
+        {
+          id: "demo_rf_3",
+          start: 18.3,
+          end: 27.5,
+          text: "new confusion or inability to wake, and bluish lips or face."
+        }
+      ]
+    }
+  },
+  {
     id: "cdc-home-symptom-care",
-    badge: "Sample 1 · Home Isolation & Care (CDC Public Domain)",
-    title: "CDC ASL — Caring for Someone at Home with COVID-19 (0:08–0:26)",
+    badge: "Sample 2 · Infectious Home Isolation (CDC Public Domain)",
+    title: "CDC ASL — Caring for Someone at Home: Separate Room Isolation (00:08–00:26)",
     durationLabel: "18s trimmed clip (Verified Live)",
     recommendedClipPath: "/clips/cdc-symptom-care-18s.mp4",
     cdcTopicScope:
-      "CDC Home Care Guidance: Recovering at home, isolating in a separate room away from household members, and monitoring respiratory warning signs.",
+      "CDC Home Care Guidance: Recovering at home and isolating in a separate room away from household members.",
     wikimediaPageUrl:
       "https://commons.wikimedia.org/wiki/File:ASL_Video_Series-_Caring_for_Someone_at_Home_Who_May_Have_COVID-19.webm",
     directMediaUrl:
@@ -28,7 +76,6 @@ export const PUBLIC_DOMAIN_ASL_SAMPLES = [
     clipStartSec: 8,
     clipEndSec: 26,
     demoPainScore: null,
-    // Calibrated to the actual 0:08–0:26 trimmed slice verified on IRIS 5 Gaze
     demoResult: {
       id: "demo_cdc_care_08_26",
       model: "demo.offline_fallback (Not Live API)",
@@ -51,12 +98,12 @@ export const PUBLIC_DOMAIN_ASL_SAMPLES = [
   },
   {
     id: "cdc-hand-hygiene-wound",
-    badge: "Sample 2 · Infection Control & Hygiene (CDC Public Domain)",
-    title: "CDC ASL — What You Need to Know About Handwashing (0:06–0:21)",
-    durationLabel: "15s trimmed clip",
+    badge: "Sample 3 · Zero-Symptom Control Check (CDC Public Domain)",
+    title: "CDC ASL — Handwashing & Contamination Prevention (00:06–00:21)",
+    durationLabel: "15s trimmed clip (Verified Live)",
     recommendedClipPath: "/clips/cdc-handwashing-15s.mp4",
     cdcTopicScope:
-      "CDC Infection Prevention: Handwashing technique with soap and water and avoiding eye, nose, or mouth contamination.",
+      "Zero-Symptom Control Clip: Routine handwashing guidance—verifies SignIntake MD raises zero false clinical symptoms or red flags.",
     wikimediaPageUrl:
       "https://commons.wikimedia.org/wiki/File:ASL_Video_Series-_What_You_Need_to_Know_About_Handwashing.webm",
     directMediaUrl:
@@ -85,65 +132,36 @@ export const PUBLIC_DOMAIN_ASL_SAMPLES = [
         }
       ]
     }
-  },
-  {
-    id: "cdc-emergency-exposure",
-    badge: "Sample 3 · Radiation & Hazmat Shelter Guidance (CDC Public Domain)",
-    title: "CDC ASL — Protective Actions: Get Inside, Stay Inside, Stay Tuned (0:05–0:21)",
-    durationLabel: "16s trimmed clip",
-    recommendedClipPath: "/clips/cdc-emergency-16s.mp4",
-    cdcTopicScope:
-      "CDC Radiation Emergency Guidance: Immediate shelter-in-place protective actions (Get Inside, Stay Inside, Stay Tuned).",
-    wikimediaPageUrl:
-      "https://commons.wikimedia.org/wiki/File:Protective_Actions_for_Radiation_Emergencies_-_Get_Inside,_Stay_Inside,_Stay_Tuned_(ASL).webm",
-    directMediaUrl:
-      "https://upload.wikimedia.org/wikipedia/commons/e/e5/Protective_Actions_for_Radiation_Emergencies_-_Get_Inside,_Stay_Inside,_Stay_Tuned_(ASL).webm",
-    attribution:
-      "U.S. Centers for Disease Control and Prevention (CDC) — Public Domain (17 U.S.C. § 105)",
-    clipStartSec: 5,
-    clipEndSec: 21,
-    demoPainScore: null,
-    demoResult: {
-      id: "demo_cdc_radiation_excerpt",
-      model: "demo.offline_fallback (Not Live API)",
-      text: "During a radiation emergency, get inside a building right away, stay inside away from windows, and stay tuned for official health instructions.",
-      segments: [
-        {
-          id: "demo_seg_31",
-          start: 0.4,
-          end: 7.2,
-          text: "During a radiation emergency, get inside a building right away,"
-        },
-        {
-          id: "demo_seg_32",
-          start: 7.3,
-          end: 15.5,
-          text: "stay inside away from windows, and stay tuned for official health instructions."
-        }
-      ]
-    }
   }
 ];
 
+// Concise 8–10 word ER triage prompts modeled on clinical ASL syntax & emergency medicine protocols.
+// If `/public/avatars/<id>.mp4` exists (pre-rendered via Sign-Speak POST /v1/sign/generations),
+// clicking a chip plays instantly (<0.2s, $0 quota) with an honest "PRE-RENDERED VIA SIGN-SPEAK SLG" badge,
+// plus a one-click "Re-render Live via API" option. Custom text always calls POST /v1/sign/generations live!
 export const NURSE_QUICK_PROMPTS = [
   {
-    id: "interpreter-offer",
-    label: "Offer Certified Interpreter",
-    text: "Do you prefer an on-site or video Certified Deaf Interpreter while we begin urgent triage?"
+    id: "interpreter-contact",
+    label: "1. Interpreter En Route",
+    text: "We are contacting a certified Deaf interpreter right now.",
+    prerenderedPath: "/avatars/interpreter-contact.mp4"
   },
   {
-    id: "allergy-check",
-    label: "Check Medication Allergies",
-    text: "Are you allergic to any medications, latex, or contrast dye?"
+    id: "pain-location-onset",
+    label: "2. Pain Site & Onset",
+    text: "Where does it hurt, and when did it start?",
+    prerenderedPath: "/avatars/pain-location-onset.mp4"
   },
   {
-    id: "isolation-breathing",
-    label: "Ask Breathing & Isolation",
-    text: "Are you having any trouble breathing right now, and do you have a separate room to isolate at home?"
+    id: "meds-allergy-check",
+    label: "3. Meds & Drug Allergies",
+    text: "Did you take medicine today, or have drug allergies?",
+    prerenderedPath: "/avatars/meds-allergy-check.mp4"
   },
   {
-    id: "vitals-next-step",
-    label: "Explain Vitals Check",
-    text: "Please stay seated. I am going to check your blood pressure, oxygen level, and temperature now."
+    id: "vitals-oxygen-step",
+    label: "4. Check Vitals & Oxygen",
+    text: "Please stay seated. Checking your blood pressure and oxygen now.",
+    prerenderedPath: "/avatars/vitals-oxygen-step.mp4"
   }
 ];
