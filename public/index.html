@@ -1,0 +1,441 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SignIntake MD — Bidirectional ASL Rapid Triage Workstation</title>
+  <meta
+    name="description"
+    content="Stateless bidirectional American Sign Language (ASL) urgent-care front-desk intake bridge powered by Sign-Speak IRIS 5 (/v1)."
+  />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <a class="skip-link" href="#main-workstation">Skip to Triage Workstation</a>
+
+  <!-- Top Clinical Header -->
+  <header class="topbar" role="banner">
+    <div class="topbar-brand">
+      <div class="brand-mark" aria-hidden="true">
+        <span class="cross-h"></span>
+        <span class="cross-v"></span>
+      </div>
+      <div>
+        <div class="brand-title-row">
+          <h1>SignIntake MD</h1>
+          <span class="clinical-pill">Stateless Pre-Interpreter Intake Bridge · Zero PHI Stored</span>
+        </div>
+        <p class="brand-tagline">
+          Immediate ASL-to-English &amp; Signing-Avatar front-desk triage while a Certified Deaf Interpreter is en route.
+        </p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div id="connection-badge" class="status-pill status-checking" role="status" aria-live="polite">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="connection-badge-text">Checking Sign-Speak /v1...</span>
+      </div>
+      <button
+        type="button"
+        id="toggle-diagnostics-btn"
+        class="btn btn-secondary"
+        aria-expanded="true"
+        aria-controls="diagnostics-drawer"
+      >
+        API Verification Panel
+      </button>
+    </div>
+  </header>
+
+  <!-- Demo / Degraded Mode Banner (Always prominent when live API key is absent or falls back) -->
+  <div id="mode-banner" class="mode-banner hidden" role="region" aria-label="Operating mode notice">
+    <div class="mode-banner-inner">
+      <strong id="mode-banner-title">DEMO MODE — Preset CDC Reference Data Active</strong>
+      <span id="mode-banner-desc">
+        <code>SIGN_SPEAK_API_KEY</code> is not configured on this server yet. Workflows use clearly labeled CDC reference transcripts so judges or developers can inspect the UI without fake live claims.
+      </span>
+    </div>
+  </div>
+
+  <!-- Collapsible API Verification & Telemetry Bar for Hackathon Judges -->
+  <section
+    id="diagnostics-drawer"
+    class="diagnostics-bar"
+    aria-label="Sign-Speak API Verification and Telemetry"
+  >
+    <div class="diag-grid">
+      <div class="diag-cell">
+        <span class="diag-label">Connection &amp; Auth Security</span>
+        <strong id="diag-auth-status">Checking /api/health...</strong>
+        <small id="diag-key-hint">Secret key stays server-side only (never in browser JS)</small>
+      </div>
+      <div class="diag-cell">
+        <span class="diag-label">Last Sign-Speak Endpoint</span>
+        <code id="diag-last-endpoint">GET /v1/usage</code>
+        <small id="diag-job-id">Job / Session ID: —</small>
+      </div>
+      <div class="diag-cell">
+        <span class="diag-label">Round-Trip Latency</span>
+        <strong id="diag-latency">— ms</strong>
+        <small id="diag-mode-flag">Awaiting first request</small>
+      </div>
+      <div class="diag-cell">
+        <span class="diag-label">Quota Guardrail &amp; Usage</span>
+        <strong id="diag-quota-summary">$100 Credit · 10h / 30d Input Cap</strong>
+        <small id="diag-quota-detail">15–18s trimmed clips &amp; server cache protect quota</small>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Dual-Column Clinical Workstation -->
+  <main id="main-workstation" class="workstation-grid">
+    <!-- LEFT COLUMN: PATIENT SIGNING STATION -->
+    <section class="panel patient-panel" aria-labelledby="patient-station-heading">
+      <div class="panel-header">
+        <div>
+          <span class="role-eyebrow">LEFT STATION · DEAF / ASL PATIENT VIEW</span>
+          <h2 id="patient-station-heading">1. Sign in ASL (Patient Input)</h2>
+        </div>
+        <div class="model-picker-wrap">
+          <label for="iris-model-select">IRIS 5 Model</label>
+          <select id="iris-model-select" aria-label="Select Sign-Speak IRIS 5 recognition model">
+            <option value="iris.5.gaze" selected>iris.5.gaze (Highest Accuracy)</option>
+            <option value="iris.5.view">iris.5.view (Balanced Live)</option>
+            <option value="iris.5.glance">iris.5.glance (Fast Triage)</option>
+            <option value="iris.5.glimpse">iris.5.glimpse (Fastest Preview)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- 3 Input Mode Tabs (Arrow-key & Tab accessible) -->
+      <div class="input-tabs" role="tablist" aria-label="ASL Input Source">
+        <button
+          type="button"
+          role="tab"
+          id="tab-samples"
+          class="tab-btn active"
+          aria-selected="true"
+          tabindex="0"
+          aria-controls="pane-samples"
+        >
+          Public-Domain CDC Samples
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-upload"
+          class="tab-btn"
+          aria-selected="false"
+          tabindex="-1"
+          aria-controls="pane-upload"
+        >
+          Upload Short Clip (≤30s)
+        </button>
+        <button
+          type="button"
+          role="tab"
+          id="tab-live"
+          class="tab-btn"
+          aria-selected="false"
+          tabindex="-1"
+          aria-controls="pane-live"
+        >
+          Live WebRTC Camera (Beta)
+        </button>
+      </div>
+
+      <!-- Tab Pane 1: Built-in Public Domain Samples -->
+      <div id="pane-samples" class="tab-pane" role="tabpanel" aria-labelledby="tab-samples">
+        <div id="sample-cards-container" class="sample-cards" role="radiogroup" aria-label="Choose a public-domain CDC ASL clip">
+          <!-- Populated by app.js -->
+        </div>
+        <div class="action-row">
+          <button type="button" id="run-sample-btn" class="btn btn-primary btn-large">
+            1. Translate Selected ASL Clip
+          </button>
+          <button
+            type="button"
+            id="compare-models-btn"
+            class="btn btn-outline"
+            title="Run fast iris.5.glimpse vs clinical-grade iris.5.gaze side-by-side to inspect accuracy & latency"
+          >
+            Compare Glimpse vs. Gaze
+          </button>
+        </div>
+      </div>
+
+      <!-- Tab Pane 2: Upload Short Video Clip -->
+      <div id="pane-upload" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-upload">
+        <div class="upload-box">
+          <label for="asl-file-input" class="upload-label">
+            <strong>Select an ASL video file (.mp4 or .webm, 10–30 seconds, max 25 MB)</strong>
+            <span>Routed strictly through your server proxy — API secret never exposed in browser.</span>
+          </label>
+          <input
+            type="file"
+            id="asl-file-input"
+            accept="video/mp4,video/webm,video/quicktime"
+          />
+          <div class="upload-method-row">
+            <label for="upload-delivery-mode">Sign-Speak /v1 Ingestion Mode:</label>
+            <select id="upload-delivery-mode">
+              <option value="base64" selected>Inline Base64 JSON (Fastest for ≤25 MB short clips)</option>
+              <option value="file_upload">Two-Step POST /v1/files (purpose=input → file_id)</option>
+            </select>
+          </div>
+          <button type="button" id="run-upload-btn" class="btn btn-primary btn-large" disabled>
+            Upload &amp; Translate ASL Clip
+          </button>
+        </div>
+      </div>
+
+      <!-- Tab Pane 3: Live WebRTC Camera -->
+      <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
+        <div class="live-controls-box">
+          <p class="helper-note">
+            Streams <strong>640×480 @ 30 fps</strong> from a real webcam over WebRTC (<code>POST /v1/realtime/calls</code>)
+            using a 60-second single-use <code>s8k_cs_...</code> token minted by <code>/api/realtime-token</code>.
+            Auto-stops at 60s to protect account quota.
+          </p>
+          <div class="action-row">
+            <button type="button" id="start-webcam-btn" class="btn btn-primary">
+              Start Live Webcam Triage (For ASL Signers)
+            </button>
+            <button type="button" id="stop-webcam-btn" class="btn btn-danger hidden">
+              Stop Live Session
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Patient Video Viewport & Always-On Persistent Captions -->
+      <div class="video-stage-card">
+        <div class="video-stage-topbar">
+          <span id="video-stage-label" class="stage-tag">Patient ASL Video Feed</span>
+          <span id="recognition-state-pill" class="state-chip state-idle" aria-live="polite">Idle · Ready</span>
+        </div>
+
+        <div class="video-frame-wrap">
+          <video
+            id="patient-video"
+            controls
+            playsinline
+            preload="metadata"
+            aria-label="Patient American Sign Language video feed"
+          ></video>
+        </div>
+
+        <!-- Always-On Persistent High-Contrast Caption Bar -->
+        <div class="persistent-caption-bar" aria-live="polite" aria-atomic="true">
+          <span class="caption-tag">PATIENT-FACING ENGLISH READ-BACK (ALWAYS ON)</span>
+          <p id="persistent-caption-text">
+            Select a public-domain CDC ASL clip above and press “1. Translate Selected ASL Clip” to begin intake.
+          </p>
+        </div>
+
+        <!-- NEW DIFFERENTIATOR: Deaf Patient Safety Read-Back & Consent Gate -->
+        <div id="patient-confirm-box" class="patient-confirm-box hidden" role="region" aria-label="Patient translation confirmation">
+          <div class="confirm-prompt-row">
+            <strong>Patient Safety Check: Does this English translation accurately match what you signed?</strong>
+            <span id="patient-confirm-badge" class="data-badge badge-neutral">Awaiting Patient Confirmation</span>
+          </div>
+          <div class="action-row">
+            <button type="button" id="patient-approve-btn" class="btn btn-confirm-yes">
+              ✓ Yes, Accurate — Lock for Nurse
+            </button>
+            <button type="button" id="patient-flag-btn" class="btn btn-confirm-no">
+              ✕ Misunderstood — Request Live Interpreter / Re-Sign
+            </button>
+          </div>
+        </div>
+
+        <p id="sample-attribution-line" class="attribution-footnote">
+          Source attribution appears here for every public-domain clip.
+        </p>
+      </div>
+
+      <!-- Patient Visual Pain Rating Scale (0–10 Accessible Keyboard-Operable Buttons) -->
+      <div class="pain-scale-card" aria-labelledby="pain-scale-heading">
+        <div class="pain-header">
+          <h3 id="pain-scale-heading">Patient Visual Pain Scale (Optional Tap · 0 = No Pain, 10 = Worst)</h3>
+          <button type="button" id="clear-pain-btn" class="btn-link">Clear selection</button>
+        </div>
+        <div id="pain-buttons-row" class="pain-grid" role="radiogroup" aria-label="Pain severity 0 to 10">
+          <!-- 0..10 buttons rendered by app.js -->
+        </div>
+      </div>
+
+      <!-- Nurse-to-Patient ASL Signing Avatar Reply Display -->
+      <div class="avatar-reply-card" aria-labelledby="patient-avatar-heading">
+        <div class="panel-subheader">
+          <div>
+            <span class="role-eyebrow">NURSE → PATIENT IN ASL (POST /v1/sign/generations)</span>
+            <h3 id="patient-avatar-heading">2. Nurse Follow-Up in American Sign Language</h3>
+          </div>
+          <span id="avatar-mode-tag" class="data-badge badge-neutral">Awaiting Nurse Prompt</span>
+        </div>
+
+        <div id="avatar-output-area" class="avatar-stage">
+          <video
+            id="avatar-video"
+            class="hidden"
+            controls
+            playsinline
+            aria-label="ASL Signing Avatar video reply for the patient"
+          ></video>
+          <div id="avatar-placeholder" class="avatar-placeholder">
+            <p id="avatar-prompt-caption" class="avatar-large-caption">
+              When the nurse sends a follow-up question on the right, the ASL Signing Avatar video and large-print prompt appear here for the patient.
+            </p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- RIGHT COLUMN: TRIAGE NURSE CONSOLE -->
+    <section class="panel nurse-panel" aria-labelledby="nurse-console-heading">
+      <div class="panel-header">
+        <div>
+          <span class="role-eyebrow">RIGHT STATION · TRIAGE NURSE CONSOLE</span>
+          <h2 id="nurse-console-heading">3. Structured Intake &amp; Verbatim English Record</h2>
+        </div>
+        <span id="data-provenance-badge" class="data-badge badge-neutral">No Intake Run Yet</span>
+      </div>
+
+      <!-- Alert Banner for Red Flags, Patient Disagreement, or API Errors -->
+      <div id="clinical-alert-box" class="alert-box hidden" role="alert"></div>
+
+      <!-- IRIS 5 Dual-Model Comparison Strip (Hidden until Compare Glimpse vs Gaze is clicked) -->
+      <div id="model-compare-card" class="compare-card hidden" role="region" aria-label="IRIS 5 Dual-Model Comparison">
+        <div class="card-title-row">
+          <h3>IRIS 5 Tier Comparison: Fast Glimpse vs. Clinical Gaze</h3>
+          <button type="button" id="close-compare-btn" class="btn-link">Dismiss</button>
+        </div>
+        <div class="compare-columns">
+          <div class="compare-col">
+            <span class="diag-label">iris.5.glimpse (Fast Triage Pass)</span>
+            <strong id="compare-glimpse-meta">—</strong>
+            <p id="compare-glimpse-text">—</p>
+          </div>
+          <div class="compare-col">
+            <span class="diag-label">iris.5.gaze (High-Accuracy Clinical Pass)</span>
+            <strong id="compare-gaze-meta">—</strong>
+            <p id="compare-gaze-text">—</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Structured Triage Summary Card (Zero-Hallucination & Negation-Aware Extraction) -->
+      <div class="triage-card" aria-labelledby="structured-triage-title">
+        <div class="card-title-row">
+          <h3 id="structured-triage-title">Preliminary Triage Intake Sheet</h3>
+          <span class="honesty-note">Negation-aware literal extraction · Requires patient confirmation before handoff</span>
+        </div>
+
+        <dl class="triage-dl">
+          <div class="triage-field">
+            <dt>Patient Verification Status</dt>
+            <dd id="field-patient-consent" class="field-unfilled">Unverified by patient</dd>
+          </div>
+          <div class="triage-field">
+            <dt>Pain Severity (0–10)</dt>
+            <dd id="field-pain" class="field-unfilled">—</dd>
+          </div>
+          <div class="triage-field triage-field-wide">
+            <dt>Stated Symptoms &amp; Pertinent Negatives</dt>
+            <dd id="field-complaint" class="field-unfilled">Awaiting ASL translation...</dd>
+          </div>
+          <div class="triage-field">
+            <dt>Anatomical Location</dt>
+            <dd id="field-location" class="field-unfilled">—</dd>
+          </div>
+          <div class="triage-field">
+            <dt>Duration / Onset</dt>
+            <dd id="field-duration" class="field-unfilled">—</dd>
+          </div>
+          <div class="triage-field triage-field-wide">
+            <dt>Medication &amp; Latex Allergies</dt>
+            <dd id="field-allergies" class="field-unfilled">—</dd>
+          </div>
+        </dl>
+
+        <div class="card-actions-bar">
+          <button type="button" id="speak-transcript-btn" class="btn btn-primary" disabled>
+            2. Read Aloud to Nurse (TTS)
+          </button>
+          <button type="button" id="download-vtt-btn" class="btn btn-secondary" disabled>
+            Export .VTT Captions
+          </button>
+          <button type="button" id="copy-note-btn" class="btn btn-secondary" disabled>
+            Copy Triage Note
+          </button>
+        </div>
+        <audio id="nurse-tts-audio" class="hidden" controls></audio>
+      </div>
+
+      <!-- Verbatim English Transcript + Click-to-Seek Timestamped Segments -->
+      <div class="transcript-card" aria-labelledby="verbatim-heading">
+        <div class="card-title-row">
+          <h3 id="verbatim-heading">Verbatim English Translation &amp; Time-Aligned Segments</h3>
+          <span class="honesty-note">Click any timestamp to jump video to exact signing moment</span>
+        </div>
+
+        <div id="full-transcript-box" class="verbatim-box" tabindex="0">
+          No ASL video translated yet.
+        </div>
+
+        <ul id="segments-list" class="segments-list" aria-label="Timestamped ASL translation segments">
+          <!-- Populated dynamically -->
+        </ul>
+      </div>
+
+      <!-- Nurse Follow-up Composer -> Renders ASL Signing Avatar for Patient -->
+      <div class="followup-card" aria-labelledby="followup-heading">
+        <div class="card-title-row">
+          <h3 id="followup-heading">4. Reply to Patient in ASL (Signing Avatar)</h3>
+          <div class="avatar-select-inline">
+            <label for="avatar-signer-select">Signer:</label>
+            <select id="avatar-signer-select" aria-label="Choose Sign-Speak Signing Avatar">
+              <option value="default-female" selected>default-female (Standard Clinical)</option>
+              <option value="v2_subj1">v2_subj1 (Theo — IRIS v2)</option>
+              <option value="v2_subj2">v2_subj2 (IRIS v2)</option>
+              <option value="v2_subj3">v2_subj3 (IRIS v2)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="quick-prompts-row" class="quick-prompts" aria-label="Common clinical follow-up questions">
+          <!-- Populated by app.js -->
+        </div>
+
+        <form id="nurse-followup-form" class="followup-form">
+          <label for="nurse-followup-input" class="sr-only">
+            Type a short clinical question or instruction to translate into an ASL Avatar video
+          </label>
+          <input
+            type="text"
+            id="nurse-followup-input"
+            maxlength="240"
+            placeholder="Type a short clinical question or instruction (max 240 chars)..."
+            required
+          />
+          <button type="submit" id="send-avatar-btn" class="btn btn-primary">
+            3. Send in ASL
+          </button>
+        </form>
+      </div>
+    </section>
+  </main>
+
+  <footer class="clinical-footer">
+    <p>
+      <strong>Clinical Scope &amp; Interpreter Rights Notice:</strong> SignIntake MD is an immediate front-desk communication bridge built for
+      <em>The IRIS 5 Hackathon: Build with Sign-Speak</em> while awaiting a qualified medical interpreter—never a replacement for Certified Deaf Interpreters (CDIs) or clinical diagnosis.
+      Built-in ASL footage uses U.S. CDC public-domain health videos (17 U.S.C. § 105).
+    </p>
+  </footer>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>
