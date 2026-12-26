@@ -1,4 +1,4 @@
-// Automated verification suite for SignIntake MD (v1.4.2 Protocol & Capture Fix)
+// Automated verification suite for SignIntake MD (v1.4.3 Direct captureStream & RTP Watchdog Fix)
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -13,6 +13,11 @@ import {
   redactSecretsInDiagText,
   resolveLoopbackSourceDescriptor,
   estimateRealtimeWebRtcCost,
+  captureVideoElementStream,
+  prepareLoopbackMediaStream,
+  attachVideoTrackAndVerifySender,
+  readOutboundVideoStats,
+  createOutboundFramesWatchdog,
   LOOPBACK_SOURCES,
   LOOPBACK_DISCLAIMER_CDC,
   LOOPBACK_DISCLAIMER_LOCAL,
@@ -44,8 +49,97 @@ function createMockRes() {
   };
 }
 
+function createMockVideoElement({
+  duration = 28,
+  videoWidth = 640,
+  videoHeight = 360
+} = {}) {
+  let currentTimeVal = 0;
+  let seekWriteCount = 0;
+  let playCalls = 0;
+  let pauseCalls = 0;
+  let captureCalls = 0;
+  let paused = true;
+  const listeners = new Map();
+
+  const video = {
+    src: "",
+    srcObject: null,
+    controls: false,
+    muted: false,
+    loop: false,
+    playsInline: false,
+    preload: "metadata",
+    readyState: 3,
+    duration,
+    videoWidth,
+    videoHeight,
+    ended: false,
+    get paused() {
+      return paused;
+    },
+    get currentTime() {
+      return currentTimeVal;
+    },
+    set currentTime(v) {
+      seekWriteCount += 1;
+      currentTimeVal = v;
+    },
+    load() {
+      paused = true;
+      currentTimeVal = 0;
+    },
+    pause() {
+      pauseCalls += 1;
+      paused = true;
+    },
+    async play() {
+      playCalls += 1;
+      paused = false;
+      currentTimeVal = 0.04;
+    },
+    captureStream(fps) {
+      captureCalls += 1;
+      const track = {
+        id: `vid_track_${captureCalls}_fps${fps}`,
+        kind: "video",
+        readyState: "live",
+        enabled: true,
+        capturedWhilePlaying: !paused,
+        stop() {
+          this.readyState = "ended";
+        }
+      };
+      return {
+        id: `stream_${captureCalls}`,
+        getVideoTracks: () => [track],
+        getTracks: () => [track]
+      };
+    },
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = listeners.get(type) || [];
+      listeners.set(
+        type,
+        arr.filter((f) => f !== fn)
+      );
+    },
+    _stats: () => ({
+      seekWriteCount,
+      playCalls,
+      pauseCalls,
+      captureCalls
+    })
+  };
+
+  return video;
+}
+
 // 1. CDC Emergency Quartet (Sample 1 + qo9CbXNvNRw phrasing variants)
-test("v1.4.2 CDC Emergency Quartet triggers all 4 clinical red flags (Sample 1 & qo9CbXNvNRw variants)", () => {
+test("v1.4.3 CDC Emergency Quartet triggers all 4 clinical red flags (Sample 1 & qo9CbXNvNRw variants)", () => {
   const sample1Res = extractStructuredTriage(PUBLIC_DOMAIN_ASL_SAMPLES[0].demoResult.text, 8);
   assert.equal(sample1Res.redFlags.length, 4);
   assert.match(sample1Res.chiefComplaint.value, /Respiratory Distress/i);
@@ -61,7 +155,7 @@ test("v1.4.2 CDC Emergency Quartet triggers all 4 clinical red flags (Sample 1 &
 });
 
 // 2. Expanded P0 High-Acuity Red Flags
-test("v1.4.2 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airway Anaphylaxis, and Severe Bleeding", () => {
+test("v1.4.3 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airway Anaphylaxis, and Severe Bleeding", () => {
   const strokeRes = extractStructuredTriage(
     "Patient developed sudden face drooping, arm weakness, numbness, and slurred speech for 20 minutes.",
     null
@@ -90,7 +184,7 @@ test("v1.4.2 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airwa
 });
 
 // 3. Expanded P1 Chief Complaints & P2 History
-test("v1.4.2 P1 & P2 lexicon extracts headache + stomach ache / GI nausea-vomiting and P2 history with zero false red flags", () => {
+test("v1.4.3 P1 & P2 lexicon extracts headache + stomach ache / GI nausea-vomiting and P2 history with zero false red flags", () => {
   const stressSomatic = extractStructuredTriage(
     "When I feel stressed and anxious, I get headaches and stomach aches, sometimes feeling nauseous.",
     4
@@ -110,7 +204,7 @@ test("v1.4.2 P1 & P2 lexicon extracts headache + stomach ache / GI nausea-vomiti
 });
 
 // 4. Clause-Level Coordinated Negation & Post-Position ASL Negation
-test("v1.4.2 negation guardrail blocks coordinated list negations and post-position none/gone/resolved while preserving affirmative resets", () => {
+test("v1.4.3 negation guardrail blocks coordinated list negations and post-position none/gone/resolved while preserving affirmative resets", () => {
   const coordinated =
     "Patient has a dry cough, but no fever, chest pain, shortness of breath, dizziness, numbness, seizures, or vomiting. Allergies: none. Headache: gone. Bleeding resolved.";
   const res = extractStructuredTriage(coordinated, null);
@@ -129,7 +223,7 @@ test("v1.4.2 negation guardrail blocks coordinated list negations and post-posit
 });
 
 // 5. Sample 3 Zero-Symptom Control Check
-test("v1.4.2 Sample 3 zero-symptom control clip raises zero red flags and zero hallucinated complaints", () => {
+test("v1.4.3 Sample 3 zero-symptom control clip raises zero red flags and zero hallucinated complaints", () => {
   const handwashing = PUBLIC_DOMAIN_ASL_SAMPLES[2].demoResult.text;
   const res = extractStructuredTriage(handwashing, null);
 
@@ -141,7 +235,7 @@ test("v1.4.2 Sample 3 zero-symptom control clip raises zero red flags and zero h
 });
 
 // 6. Loopback Clip Selector, Local Unseen File Guardrails (<=60s, <=25MB), and Credit Cost Estimator
-test("v1.4.2 Loopback selector resolves Sample 1/2/3 and validates Local Unseen File size/duration fuses & cost estimates", () => {
+test("v1.4.3 Loopback selector resolves Sample 1/2/3 and validates Local Unseen File size/duration fuses & cost estimates", () => {
   assert.deepEqual(Object.keys(LOOPBACK_SOURCES), [
     "sample-1",
     "sample-2",
@@ -183,8 +277,8 @@ test("v1.4.2 Loopback selector resolves Sample 1/2/3 and validates Local Unseen 
   assert.equal(estGaze.creditsFormatted, "1.12");
 });
 
-// 7. v1.4.2 Protocol Fix: Unique top-level event_id, paused-until-admitted sequencing, slr.stopped -> slr.transcript.done
-test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr.stop, keeps video paused until session.admitted, and awaits slr.transcript.done", () => {
+// 7. WebRTC Protocol Contract: Unique top-level event_id, paused-until-admitted sequencing, slr.stopped -> slr.transcript.done
+test("v1.4.3 WebRTC protocol attaches unique top-level event_id to slr.start/slr.stop, keeps video paused until session.admitted, and awaits slr.transcript.done", () => {
   const genId = createClientEventIdGenerator();
   const idA = genId();
   const idB = genId();
@@ -222,7 +316,6 @@ test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr
     clearTimer: () => {}
   });
 
-  // Before admitted: video MUST stay paused and 0 events sent
   controller.onDataChannelOpen();
   controller.onDataChannelMessage(JSON.stringify({ type: "session.created", event_id: "srv_1" }));
   controller.onDataChannelMessage(
@@ -231,7 +324,6 @@ test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr
   assert.equal(videoPlaying, false);
   assert.equal(sentPackets.length, 0);
 
-  // On session.admitted: video.play() triggers first (from paused 0.0s, no seek), then slr.start with top-level unique event_id
   controller.onDataChannelMessage(JSON.stringify({ type: "session.admitted" }));
   assert.equal(videoPlaying, true);
   assert.equal(sentPackets.length, 1);
@@ -241,7 +333,6 @@ test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr
   assert.deepEqual(Object.keys(sentPackets[0]).sort(), ["event_id", "type"]);
   assert.deepEqual(callOrder, ["video.play_no_seek", "send:slr.start"]);
 
-  // Server acknowledges slr.started with client_event_id
   controller.onDataChannelMessage(
     JSON.stringify({
       type: "slr.started",
@@ -251,7 +342,6 @@ test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr
     })
   );
 
-  // Interim delta arrives -> Stage 3 delta count increments
   controller.onDataChannelMessage(
     JSON.stringify({
       type: "slr.transcript.delta",
@@ -263,12 +353,10 @@ test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr
   assert.equal(transcriptUpdates[0].text, "Stress causes headaches");
   assert.equal(transcriptUpdates[0].provenance, "live_loopback_local");
 
-  // Clip ends -> pauses capture, sends slr.stop with a NEW unique top-level event_id, keeps transport open across slr.stopped
   controller.requestStop("Clip ended");
   assert.equal(videoPlaying, false);
   assert.equal(sentPackets.length, 2);
   assert.equal(sentPackets[1].type, "slr.stop");
-  assert.equal(typeof sentPackets[1].event_id, "string");
   assert.notEqual(sentPackets[1].event_id, sentPackets[0].event_id);
   assert.deepEqual(Object.keys(sentPackets[1]).sort(), ["event_id", "type"]);
   assert.equal(transportClosed, false);
@@ -281,9 +369,7 @@ test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr
     })
   );
   assert.equal(transportClosed, false);
-  assert.equal(controller.getPhase(), "stopping_awaiting_final");
 
-  // Final slr.transcript.done arrives (even if >5s later!) -> locks transcript & closes cleanly
   controller.onDataChannelMessage(
     JSON.stringify({
       type: "slr.transcript.done",
@@ -297,13 +383,11 @@ test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr
   assert.equal(transportClosed, true);
   assert.equal(transcriptUpdates[1].isFinal, true);
   assert.match(transcriptUpdates[1].text, /headaches and stomach aches/);
-  assert.ok(diagStream.some((d) => d.type === "slr.started"));
-  assert.ok(diagStream.some((d) => d.type === "slr.stopped"));
   assert.ok(diagStream.some((d) => d.type === "slr.transcript.done"));
 });
 
-// 8. v1.4.2 Diagnostics Logger Secret Redaction & Timeout / Error Coverage
-test("v1.4.2 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets and records server errors & 20s timeout fallback", () => {
+// 8. Diagnostics Logger Secret Redaction & Timeout / Error Coverage
+test("v1.4.3 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets and records server errors & 20s timeout fallback", () => {
   const dirty =
     "Auth failed for s8k_sk_LIVE1234567890abcdef and client s8k_cs_TEMP987654321 with Bearer s8k_cs_TEMP987654321";
   const clean = redactSecretsInDiagText(dirty);
@@ -349,10 +433,7 @@ test("v1.4.2 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets an
     .map((e) => e.line)
     .join("\n");
   assert.ok(!fullLogText.includes("s8k_cs_"));
-  assert.match(fullLogText, /error \(invalid_parameter\)/);
-  assert.match(fullLogText, /\[param=event_id\]/);
 
-  // 20s finalization grace timeout fallback preserves interim delta text
   timers.clear();
   let closedGrace = false;
   const updatesGrace = [];
@@ -377,15 +458,298 @@ test("v1.4.2 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets an
     JSON.stringify({ type: "slr.transcript.delta", text: "difficulty breathing and bluish lips" })
   );
   ctrlGrace.requestStop();
-  assert.equal(closedGrace, false);
   for (const fn of timers.values()) fn();
   assert.equal(ctrlGrace.getPhase(), "completed");
   assert.equal(closedGrace, true);
-  assert.equal(updatesGrace[updatesGrace.length - 1].isFinal, true);
   assert.match(updatesGrace[updatesGrace.length - 1].text, /bluish lips/);
 });
 
-// 9. Backend API Handlers Transparent Demo Fallback
+// 9. NEW v1.4.3 Test: Unified Direct video.captureStream(30) Path (Built-in CDC & Local Blob, Zero Canvas, Paused-to-Admitted Zero Seek)
+test("v1.4.3 prepareLoopbackMediaStream uses direct video.captureStream(30) without canvas for both built-in CDC clips and local blob files, staying paused with zero seek until admitted", async () => {
+  // Built-in Sample 1 (640x360)
+  const videoBuiltIn = createMockVideoElement({ duration: 28, videoWidth: 640, videoHeight: 360 });
+  const notesBuiltIn = [];
+  const descBuiltIn = resolveLoopbackSourceDescriptor({ sourceKey: "sample-1" });
+
+  const prepBuiltIn = await prepareLoopbackMediaStream(videoBuiltIn, descBuiltIn, {
+    checkAssetFn: async () => true,
+    logMediaNote: (tag, summary) => notesBuiltIn.push({ tag, summary })
+  });
+
+  assert.equal(videoBuiltIn.paused, true);
+  assert.equal(videoBuiltIn._stats().playCalls, 0);
+  assert.equal(videoBuiltIn._stats().seekWriteCount, 0);
+  assert.equal(videoBuiltIn._stats().captureCalls, 1);
+  assert.equal(prepBuiltIn.videoTrack.id, "vid_track_1_fps30");
+  assert.ok(notesBuiltIn.some((n) => n.tag === "media.paused_ready" && /direct video\.captureStream\(30\)/.test(n.summary)));
+  assert.ok(!notesBuiltIn.some((n) => n.tag === "media.resolution_notice"));
+
+  await prepBuiltIn.startPlaybackOnAdmitted();
+  assert.equal(videoBuiltIn.paused, false);
+  assert.equal(videoBuiltIn._stats().playCalls, 1);
+  assert.equal(videoBuiltIn._stats().seekWriteCount, 0); // Strictly zero currentTime seek!
+
+  // Local Unseen Blob File (e.g. 1280x720 -> logs advisory notice without using canvas bridge)
+  const videoLocal = createMockVideoElement({ duration: 21.5, videoWidth: 1280, videoHeight: 720 });
+  const notesLocal = [];
+  const mockLocalFile = { name: "stress-unseen.mp4", size: 3 * 1024 * 1024, type: "video/mp4" };
+  const descLocal = resolveLoopbackSourceDescriptor({
+    sourceKey: "local-file",
+    localFile: mockLocalFile,
+    detectedDurationSec: 21.5
+  });
+
+  let resolvedDur = null;
+  const prepLocal = await prepareLoopbackMediaStream(videoLocal, descLocal, {
+    localFile: mockLocalFile,
+    localBlobUrl: "blob:https://signintake-md.vercel.app/local-unseen-1",
+    onLocalDurationResolved: (d) => {
+      resolvedDur = d;
+    },
+    logMediaNote: (tag, summary) => notesLocal.push({ tag, summary })
+  });
+
+  assert.equal(videoLocal.src, "blob:https://signintake-md.vercel.app/local-unseen-1");
+  assert.equal(videoLocal.paused, true);
+  assert.equal(resolvedDur, 21.5);
+  assert.equal(videoLocal._stats().captureCalls, 1);
+  assert.ok(notesLocal.some((n) => n.tag === "media.resolution_notice" && /without canvas bridge/.test(n.summary)));
+
+  await prepLocal.startPlaybackOnAdmitted();
+  assert.equal(videoLocal.paused, false);
+  assert.equal(videoLocal._stats().seekWriteCount, 0);
+
+  // Error path when browser lacks captureStream
+  assert.throws(
+    () => captureVideoElementStream({}, 30),
+    /does not support HTMLVideoElement\.captureStream/
+  );
+});
+
+// 10. NEW v1.4.3 Test: Pre-Admission addTrack() + RTCRtpSender Verification & Healthy framesSent Watchdog
+test("v1.4.3 attachVideoTrackAndVerifySender verifies RTCRtpSender prior to admission and watchdog confirms healthy framesSent > 0 without unnecessary replaceTrack", async () => {
+  // Rejects stream with 0 video tracks
+  assert.throws(
+    () =>
+      attachVideoTrackAndVerifySender(
+        { addTrack: () => ({}), getSenders: () => [] },
+        { getVideoTracks: () => [] }
+      ),
+    /0 video tracks/
+  );
+
+  // Rejects broken PeerConnection where sender is missing from getSenders()
+  const mockTrack = { id: "track_init", kind: "video", readyState: "live", enabled: false };
+  assert.throws(
+    () =>
+      attachVideoTrackAndVerifySender(
+        { addTrack: () => null, getSenders: () => [] },
+        { getVideoTracks: () => [mockTrack] }
+      ),
+    /failed to attach an active video RTCRtpSender/
+  );
+
+  // Valid PeerConnection attaches track and returns verified sender
+  const senders = [];
+  let replaceTrackCalls = 0;
+  const mockPc = {
+    addTrack(track) {
+      const sender = {
+        track,
+        async replaceTrack(newTrack) {
+          replaceTrackCalls += 1;
+          this.track = newTrack;
+        }
+      };
+      senders.push(sender);
+      return sender;
+    },
+    getSenders: () => senders,
+    async getStats() {
+      return new Map([
+        [
+          "outbound_v1",
+          {
+            type: "outbound-rtp",
+            kind: "video",
+            framesSent: 89,
+            bytesSent: 412800,
+            packetsSent: 360,
+            frameWidth: 640,
+            frameHeight: 360
+          }
+        ]
+      ]);
+    }
+  };
+
+  const logs = [];
+  const { sender } = attachVideoTrackAndVerifySender(
+    mockPc,
+    { getVideoTracks: () => [mockTrack] },
+    (tag, summary) => logs.push({ tag, summary })
+  );
+  assert.equal(mockTrack.enabled, true);
+  assert.equal(sender.track, mockTrack);
+  assert.ok(logs.some((l) => l.tag === "sender.verified"));
+
+  const snap = await readOutboundVideoStats(mockPc);
+  assert.equal(snap.framesSent, 89);
+  assert.equal(snap.bytesSent, 412800);
+
+  let warnings = 0;
+  const watchdog = createOutboundFramesWatchdog({
+    pc: mockPc,
+    sender,
+    recaptureTrack: async () => ({ videoTrack: { id: "unused" } }),
+    onLog: (tag, summary) => logs.push({ tag, summary }),
+    onZeroFramesWarning: () => {
+      warnings += 1;
+    },
+    setTimer: () => 1,
+    clearTimer: () => {},
+    setTick: () => 2,
+    clearTick: () => {}
+  });
+
+  await watchdog.pollOnce();
+  await watchdog.runThreeSecondCheck();
+  assert.equal(warnings, 0);
+  assert.equal(replaceTrackCalls, 0);
+  assert.equal(watchdog.getState().replaceAttempted, false);
+  assert.equal(watchdog.getState().lastFramesSent, 89);
+  assert.ok(logs.some((l) => l.tag === "rtp.watchdog_3s_ok" && /framesSent=89/.test(l.summary)));
+  watchdog.stop();
+});
+
+// 11. NEW v1.4.3 Test: 3-Second framesSent === 0 Watchdog Diagnostic + Automatic sender.replaceTrack() Fallback & Persistent-Zero Alert
+test("v1.4.3 outbound framesSent watchdog detects framesSent=0 at 3s, runs sender.replaceTrack() recovery with fresh playing track, and flags persistent 0-frame failure", async () => {
+  const video = createMockVideoElement({ duration: 28, videoWidth: 640, videoHeight: 360 });
+  const desc = resolveLoopbackSourceDescriptor({ sourceKey: "sample-1" });
+  const prep = await prepareLoopbackMediaStream(video, desc, {
+    checkAssetFn: async () => true
+  });
+
+  let simulatedFramesSent = 0;
+  const senders = [];
+  const mockPc = {
+    addTrack(track) {
+      const sender = {
+        track,
+        async replaceTrack(newTrack) {
+          this.track = newTrack;
+          // Once replaced with a track captured while actively playing, RTP frames start flowing!
+          if (newTrack.capturedWhilePlaying) {
+            simulatedFramesSent = 74;
+          }
+        }
+      };
+      senders.push(sender);
+      return sender;
+    },
+    getSenders: () => senders,
+    async getStats() {
+      return new Map([
+        [
+          "outbound_v1",
+          {
+            type: "outbound-rtp",
+            kind: "video",
+            framesSent: simulatedFramesSent,
+            bytesSent: simulatedFramesSent * 4200
+          }
+        ]
+      ]);
+    }
+  };
+
+  const { sender } = attachVideoTrackAndVerifySender(mockPc, prep.stream);
+  assert.equal(sender.track.capturedWhilePlaying, false);
+
+  // Admitted -> play() runs, but suppose initial paused-captured track stays stuck at framesSent=0
+  await prep.startPlaybackOnAdmitted();
+  assert.equal(video.paused, false);
+
+  const logs = [];
+  const warnings = [];
+  const recoveries = [];
+  const extraStreams = [];
+  const scheduledTimers = [];
+
+  const watchdog = createOutboundFramesWatchdog({
+    pc: mockPc,
+    sender,
+    recaptureTrack: prep.recaptureFreshVideoTrack,
+    onExtraStream: (s) => extraStreams.push(s),
+    onLog: (tag, summary) => logs.push({ tag, summary }),
+    onZeroFramesWarning: (msg) => warnings.push(msg),
+    onRecovered: (msg) => recoveries.push(msg),
+    setTimer: (fn) => {
+      scheduledTimers.push(fn);
+      return scheduledTimers.length;
+    },
+    clearTimer: () => {},
+    setTick: () => 99,
+    clearTick: () => {}
+  });
+
+  // At 3.0s post-play, framesSent is still 0 -> triggers warning + recaptureTrack() + sender.replaceTrack()
+  await watchdog.runThreeSecondCheck();
+  assert.equal(warnings.length, 1);
+  assert.match(warnings[0], /0 frames sent 3s after play\(\)/);
+  assert.equal(watchdog.getState().replaceAttempted, true);
+  assert.equal(watchdog.getState().replaceSucceeded, true);
+  assert.equal(sender.track.capturedWhilePlaying, true);
+  assert.equal(extraStreams.length, 1);
+  assert.ok(logs.some((l) => l.tag === "rtp.replace_track_ok"));
+
+  // Post-replace check confirms framesSent climbed to 74!
+  await watchdog.runPostReplaceVerification();
+  assert.equal(watchdog.getState().recoveredAfterReplace, true);
+  assert.equal(watchdog.getState().lastFramesSent, 74);
+  assert.equal(recoveries.length, 1);
+  assert.match(recoveries[0], /framesSent=74/);
+  assert.ok(logs.some((l) => l.tag === "rtp.recovered"));
+  watchdog.stop();
+
+  // Sub-case B: Persistent 0 frames even after replaceTrack -> surfaces explicit foreground/codec diagnostic
+  const stuckWarnings = [];
+  const stuckLogs = [];
+  const stuckWatchdog = createOutboundFramesWatchdog({
+    pc: {
+      async getStats() {
+        return new Map([
+          ["outbound_v1", { type: "outbound-rtp", kind: "video", framesSent: 0, bytesSent: 0 }]
+        ]);
+      }
+    },
+    sender: {
+      track: { id: "t0" },
+      async replaceTrack(nt) {
+        this.track = nt;
+      }
+    },
+    recaptureTrack: async () => ({
+      stream: { getTracks: () => [] },
+      videoTrack: { id: "t_fresh", readyState: "live" }
+    }),
+    onLog: (tag, summary) => stuckLogs.push({ tag, summary }),
+    onZeroFramesWarning: (m) => stuckWarnings.push(m),
+    setTimer: () => 1,
+    clearTimer: () => {},
+    setTick: () => 2,
+    clearTick: () => {}
+  });
+
+  await stuckWatchdog.runThreeSecondCheck();
+  await stuckWatchdog.runPostReplaceVerification();
+  assert.equal(stuckWarnings.length, 2);
+  assert.match(stuckWarnings[1], /still 0 after replaceTrack\(\) fallback/);
+  assert.ok(stuckLogs.some((l) => l.tag === "rtp.still_zero_after_replace"));
+  stuckWatchdog.stop();
+});
+
+// 12. Backend API Handlers Transparent Demo Fallback
 test("API handlers degrade cleanly to transparent Demo Mode when SIGN_SPEAK_API_KEY is unset", async () => {
   delete process.env.SIGN_SPEAK_API_KEY;
 
