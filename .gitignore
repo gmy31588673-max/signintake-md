@@ -1,7 +1,21 @@
+# Local environment secrets (NEVER commit real API keys!)
 .env
 .env.*
 !.env.example
+
+# Vercel & build artifacts
 .vercel
+.vercel/
 node_modules/
+dist/
+coverage/
+
+# Temporary media & local FFmpeg scratch files
+*.tmp.mp4
+*.raw.webm
+
+# OS & editor files
 .DS_Store
+Thumbs.db
 *.log
+*.swp
