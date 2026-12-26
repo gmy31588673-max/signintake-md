@@ -1,18 +1,21 @@
-// SignIntake MD — Main Frontend Controller (v1.4.1 Release)
+// SignIntake MD — Main Frontend Controller (v1.4.2 Protocol & Zero-Freeze Capture Fix)
 //
-// v1.4.1 Upgrades:
-// 1. Multi-Source WebRTC Loopback Self-Test Selector (`LOOPBACK_SOURCES` + `resolveLoopbackSourceDescriptor`):
-//    - Supports Sample 1 (28s CDC Red Flags), Sample 2 (18s CDC Home Isolation), Sample 3 (15s CDC Handwashing
-//      Zero-Symptom Control), AND `local-file` (any local unseen `.mp4`/`.webm` streamed strictly from a
-//      browser-only `blob:` URL via `HTMLVideoElement.captureStream(30)` — zero server storage, zero webcam).
-//    - Explicit honest provenance labels:
-//      * Built-in CDC clips -> `Loopback Self-Test · CDC Public Domain · Not a live camera`
-//      * Local unseen file  -> `Loopback Self-Test · Local Unseen File · Not a live camera`
-// 2. Hard Quota Guardrails & Live Credit Estimator (`estimateRealtimeWebRtcCost`):
-//    - Blocks local files > 25 MB or > 60 seconds BEFORE minting any `s8k_cs_...` token so quota cannot burn.
-//    - Displays estimated WebRTC USD & credit spend dynamically per selected IRIS 5 model and clip duration.
-// 3. Preserves `createRealtimeProtocolController` (`session.admitted` -> `slr.start`, `slr.stop` ->
-//    `slr.transcript.done`, 4-stage handshake pills, timeouts, and Live Webcam Beta).
+// Verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime):
+// 1. Top-level unique `event_id` (`crypto.randomUUID()`) automatically attached to every client event
+//    (`{ event_id, type: "slr.start" }` and `{ event_id, type: "slr.stop" }`), matching server
+//    `client_event_id` acknowledgements (`slr.started`, `slr.stopped`).
+// 2. Zero-Freeze Loopback Capture (`prepareLoopbackMediaStream` + `onAdmitted`):
+//    - Freshly loads video paused at `0.0s` (`loadeddata`) BEFORE minting token / SDP / Waiting Room.
+//    - Streams via a `<=640px` even-dimension `canvas.captureStream(30)` frame bridge (with fallback to
+//      `video.captureStream(30)`), eliminating Chromium's `HTMLVideoElement.captureStream` pause/seek
+//      track freeze and normalizing 1080p local files to Sign-Speak's recommended 640px WebRTC size.
+//    - On `session.admitted`, calls `video.play()` directly from `0.0s` with ZERO `currentTime` seeking.
+//      Applies identically to built-in CDC clips and browser-only `blob:` Local Unseen Files.
+// 3. Generous Finalization Grace (`20,000 ms` after `slr.stop` / `slr.stopped`) so `iris.5.gaze` and
+//    longer 28s utterances across international RTT never get cut off prematurely at 5s.
+// 4. Token-Redacted Raw DataChannel & Outbound RTP Diagnostics Panel (`redactSecretsInDiagText`):
+//    - Logs every `OUT ->`, `IN <-` (including payload keys, `event_id`, `client_event_id`, `item_id`,
+//      and errors), and `RTP · framesSent` snapshot while scrubbing any `s8k_sk_` / `s8k_cs_` / `Bearer` secrets.
 
 import { PUBLIC_DOMAIN_ASL_SAMPLES, NURSE_QUICK_PROMPTS } from "./samples.js";
 import { extractStructuredTriage, buildVttFromSegments } from "./triage-extractor.js";
@@ -83,6 +86,26 @@ export const LOOPBACK_SOURCES = {
   }
 };
 
+export function redactSecretsInDiagText(input) {
+  return String(input ?? "")
+    .replace(/\bs8k_(?:sk|cs)_[A-Za-z0-9_-]+/g, "[REDACTED_TOKEN]")
+    .replace(/\bBearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
+}
+
+export function createClientEventIdGenerator() {
+  let seq = 0;
+  return () => {
+    seq += 1;
+    if (
+      typeof globalThis.crypto !== "undefined" &&
+      typeof globalThis.crypto.randomUUID === "function"
+    ) {
+      return globalThis.crypto.randomUUID();
+    }
+    return `evt_${Date.now()}_${seq}_${Math.random().toString(36).slice(2, 8)}`;
+  };
+}
+
 export function estimateRealtimeWebRtcCost(durationSec, requestedModel = "iris.5.gaze") {
   const effectiveModel =
     requestedModel === "iris.5.glimpse" || !REALTIME_MODEL_RATES_USD_PER_MIN[requestedModel]
@@ -142,7 +165,6 @@ export function resolveLoopbackSourceDescriptor({
     };
   }
 
-  // Local unseen file validation & quota fuses
   if (!localFile) {
     return {
       ok: false,
@@ -221,10 +243,14 @@ export function createRealtimeProtocolController({
   closeTransport,
   onStageChange = () => {},
   onAdmitted = () => {},
+  onStopCapture = () => {},
   onTranscriptUpdate = () => {},
+  onDiagnosticLog = () => {},
   onError = () => {},
-  admissionTimeoutMs = 20_000,
-  finalizeTimeoutMs = 5_000,
+  nextEventId = createClientEventIdGenerator(),
+  nowMs = () => Date.now(),
+  admissionTimeoutMs = 25_000,
+  finalizeTimeoutMs = 20_000,
   maxActiveDurationMs = 60_000,
   setTimer = (fn, ms) => setTimeout(fn, ms),
   clearTimer = (id) => clearTimeout(id)
@@ -235,7 +261,10 @@ export function createRealtimeProtocolController({
   let quotaCapTimer = null;
   let latestText = "";
   let latestSegments = [];
+  let deltaCount = 0;
   let closed = false;
+  const startedAtMs = nowMs();
+  const diagEntries = [];
 
   const isLoopback = sourceMode === "loopback" || sourceMode === "loopback_local";
   const resolvedDisclaimer =
@@ -251,6 +280,35 @@ export function createRealtimeProtocolController({
       : isLoopback
       ? "live_loopback"
       : "live";
+
+  function appendDiag(direction, type, summary = "") {
+    const elapsedSec = ((nowMs() - startedAtMs) / 1000).toFixed(2);
+    const safeType = redactSecretsInDiagText(type);
+    const safeSummary = redactSecretsInDiagText(summary);
+    const line = `[+${elapsedSec}s] ${direction} ${safeType}${
+      safeSummary ? ` · ${safeSummary}` : ""
+    }`;
+    const entry = {
+      elapsedSec: Number(elapsedSec),
+      direction,
+      type: safeType,
+      summary: safeSummary,
+      line
+    };
+    diagEntries.push(entry);
+    onDiagnosticLog(entry, diagEntries);
+    return entry;
+  }
+
+  function emitClientEvent(eventPayload) {
+    const packet = {
+      event_id: eventPayload.event_id || nextEventId(),
+      ...eventPayload
+    };
+    appendDiag("OUT ->", packet.type, `event_id=${packet.event_id.slice(0, 12)}`);
+    sendJson(packet);
+    return packet;
+  }
 
   function clearAllTimers() {
     if (admissionTimer !== null) {
@@ -272,20 +330,43 @@ export function createRealtimeProtocolController({
     closed = true;
     phase = nextPhase;
     clearAllTimers();
+    appendDiag("SYS ·", `session.${nextPhase}`, detail);
     onStageChange({ phase, step: stageStep, detail, variant: statusVariant, sourceMode });
     closeTransport();
   }
 
   function extractTextAndSegments(msg) {
-    const segs = Array.isArray(msg.segments) ? msg.segments : [];
-    const text =
-      typeof msg.text === "string" && msg.text.trim()
-        ? msg.text.trim()
-        : segs
-            .map((s) => (s && typeof s.text === "string" ? s.text.trim() : ""))
-            .filter(Boolean)
-            .join(" ");
-    return { text, segments: segs };
+    const rawSegs = Array.isArray(msg.segments)
+      ? msg.segments
+      : Array.isArray(msg.item?.segments)
+      ? msg.item.segments
+      : [];
+    const candidates = [
+      msg.text,
+      msg.transcript,
+      msg.delta,
+      msg.item?.text,
+      msg.item?.transcript,
+      msg.output?.text
+    ];
+    let resolvedText = "";
+    for (const c of candidates) {
+      if (typeof c === "string" && c.trim()) {
+        resolvedText = c.trim();
+        break;
+      }
+    }
+    if (!resolvedText && rawSegs.length > 0) {
+      resolvedText = rawSegs
+        .map((s) =>
+          s && typeof (s.text ?? s.transcript ?? s.delta) === "string"
+            ? String(s.text ?? s.transcript ?? s.delta).trim()
+            : ""
+        )
+        .filter(Boolean)
+        .join(" ");
+    }
+    return { text: resolvedText, segments: rawSegs };
   }
 
   return {
@@ -293,11 +374,18 @@ export function createRealtimeProtocolController({
     getSourceMode: () => sourceMode,
     getProvenance: () => provenance,
     getDisclaimerLabel: () => resolvedDisclaimer,
+    getDeltaCount: () => deltaCount,
+    getDiagnosticsLog: () => [...diagEntries],
     getLatestTranscript: () => ({ text: latestText, segments: latestSegments }),
+
+    logSystemNote(tag, summary) {
+      return appendDiag("SYS ·", tag, summary);
+    },
 
     onDataChannelOpen() {
       if (closed) return;
       phase = "waiting_admission";
+      appendDiag("SYS ·", "datachannel.open", "sign-speak-events open; awaiting session.admitted");
       onStageChange({
         phase,
         step: 2,
@@ -308,7 +396,7 @@ export function createRealtimeProtocolController({
       admissionTimer = setTimer(() => {
         if (phase === "waiting_admission" && !closed) {
           const errMsg =
-            "Timed out waiting 20s for Sign-Speak session.admitted (realtime worker busy).";
+            "Timed out waiting 25s for Sign-Speak session.admitted (realtime worker busy).";
           onError({ code: "admission_timeout", message: errMsg, fatal: true });
           shutdown("error", 2, errMsg, "error");
         }
@@ -321,11 +409,13 @@ export function createRealtimeProtocolController({
       try {
         msg = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
       } catch {
+        appendDiag("IN <-", "non_json_message", "Ignored malformed DataChannel payload");
         return;
       }
       if (!msg || typeof msg.type !== "string") return;
 
       if (msg.type === "session.created") {
+        appendDiag("IN <-", "session.created", msg.event_id ? `id=${String(msg.event_id).slice(0, 12)}` : "");
         onStageChange({
           phase,
           step: 2,
@@ -338,11 +428,12 @@ export function createRealtimeProtocolController({
 
       if (msg.type === "session.waiting") {
         const qPos =
-          typeof msg.queue_position === "number" ? ` (Queue #${msg.queue_position})` : "";
+          typeof msg.queue_position === "number" ? `Queue #${msg.queue_position}` : "queue pending";
+        appendDiag("IN <-", "session.waiting", qPos);
         onStageChange({
           phase: "waiting_admission",
           step: 2,
-          detail: `In Sign-Speak waiting room${qPos} — media paused until session.admitted...`,
+          detail: `In Sign-Speak waiting room (${qPos}) — video paused at 0.0s until session.admitted...`,
           variant: "working",
           sourceMode
         });
@@ -354,15 +445,16 @@ export function createRealtimeProtocolController({
           clearTimer(admissionTimer);
           admissionTimer = null;
         }
+        appendDiag("IN <-", "session.admitted", "Worker ready -> starting video.play() & slr.start");
         phase = "active_signing";
         onAdmitted();
-        sendJson({ type: "slr.start" });
+        emitClientEvent({ type: "slr.start" });
         onStageChange({
           phase,
-          step: 3,
+          step: 2,
           detail: isLoopback
-            ? `Admitted · Streaming ${resolvedDisclaimer}`
-            : "Admitted · Live Webcam Signing Active (60s cap)",
+            ? `Admitted · Sent slr.start (${resolvedDisclaimer})`
+            : "Admitted · Sent slr.start (Live Webcam 60s cap)",
           variant: "working",
           sourceMode
         });
@@ -375,12 +467,28 @@ export function createRealtimeProtocolController({
       }
 
       if (msg.type === "slr.started") {
+        const ack = msg.client_event_id ? `ack=${String(msg.client_event_id).slice(0, 12)}` : "";
+        const item = msg.item_id ? ` item=${String(msg.item_id).slice(0, 14)}` : "";
+        appendDiag("IN <-", "slr.started", `${ack}${item}`.trim());
         onStageChange({
           phase: "active_signing",
           step: 3,
           detail: isLoopback
-            ? `SLR Active · Decoding Stream (${resolvedDisclaimer})`
-            : "SLR Active · Decoding Live Webcam Signing...",
+            ? `SLR Started · Streaming 30fps frames (${resolvedDisclaimer})`
+            : "SLR Started · Decoding Live Webcam Signing...",
+          variant: "working",
+          sourceMode
+        });
+        return;
+      }
+
+      if (msg.type === "slr.stopped") {
+        const ack = msg.client_event_id ? `ack=${String(msg.client_event_id).slice(0, 12)}` : "";
+        appendDiag("IN <-", "slr.stopped", `${ack} · awaiting slr.transcript.done`.trim());
+        onStageChange({
+          phase: "stopping_awaiting_final",
+          step: 4,
+          detail: "Server confirmed slr.stopped — computing final IRIS 5 transcript...",
           variant: "working",
           sourceMode
         });
@@ -388,12 +496,22 @@ export function createRealtimeProtocolController({
       }
 
       if (msg.type === "slr.transcript.delta") {
+        deltaCount += 1;
         const { text, segments } = extractTextAndSegments(msg);
-        latestText = text;
-        latestSegments = segments;
+        if (text) latestText = text;
+        if (segments.length > 0) latestSegments = segments;
+
+        const keysList = Object.keys(msg).join(",");
+        const preview = text ? `"${text.slice(0, 72)}${text.length > 72 ? "..." : ""}"` : `(empty delta · keys=${keysList})`;
+        appendDiag(
+          "IN <-",
+          `slr.transcript.delta#${deltaCount}`,
+          `segs=${segments.length} ${preview}`
+        );
+
         onTranscriptUpdate({
-          text,
-          segments,
+          text: latestText,
+          segments: latestSegments,
           isFinal: false,
           provenance,
           disclaimerLabel: resolvedDisclaimer,
@@ -403,8 +521,8 @@ export function createRealtimeProtocolController({
           phase,
           step: 3,
           detail: isLoopback
-            ? `Receiving live deltas (${resolvedDisclaimer})`
-            : "Receiving live WebRTC transcript deltas...",
+            ? `Live Deltas (${deltaCount}) · ${resolvedDisclaimer}`
+            : `Receiving live WebRTC transcript deltas (${deltaCount})...`,
           variant: "working",
           sourceMode
         });
@@ -416,37 +534,64 @@ export function createRealtimeProtocolController({
         if (text) latestText = text;
         if (segments.length > 0) latestSegments = segments;
 
-        onTranscriptUpdate({
-          text: latestText,
-          segments: latestSegments,
-          isFinal: true,
-          provenance,
-          disclaimerLabel: resolvedDisclaimer,
-          confidence: msg.confidence ?? null
-        });
+        const keysList = Object.keys(msg).join(",");
+        const preview = latestText
+          ? `"${latestText.slice(0, 80)}${latestText.length > 80 ? "..." : ""}"`
+          : `(empty final text · keys=${keysList})`;
+        appendDiag(
+          "IN <-",
+          "slr.transcript.done",
+          `${msg.model ? `model=${msg.model} ` : ""}segs=${latestSegments.length} ${preview}`
+        );
 
-        const confNote =
-          typeof msg.confidence === "number" ? ` (conf ${msg.confidence.toFixed(2)})` : "";
-        const doneLabel = isLoopback
-          ? `Loopback Utterance Locked${confNote} · Not a live camera`
-          : `Live Utterance Locked${confNote}`;
-        shutdown("completed", 4, doneLabel, "done");
+        if (latestText) {
+          onTranscriptUpdate({
+            text: latestText,
+            segments: latestSegments,
+            isFinal: true,
+            provenance,
+            disclaimerLabel: resolvedDisclaimer,
+            confidence: msg.confidence ?? null
+          });
+          const confNote =
+            typeof msg.confidence === "number" ? ` (conf ${msg.confidence.toFixed(2)})` : "";
+          const doneLabel = isLoopback
+            ? `Loopback Utterance Locked${confNote} · Not a live camera`
+            : `Live Utterance Locked${confNote}`;
+          shutdown("completed", 4, doneLabel, "done");
+        } else {
+          shutdown(
+            "completed",
+            4,
+            "slr.transcript.done received with empty text (0 ASL signs decoded — inspect RTP framesSent in log).",
+            "idle"
+          );
+        }
         return;
       }
 
       if (msg.type === "error" || msg.type === "session.expired" || msg.type === "session_expired") {
         const code = msg.error?.code || msg.code || msg.type;
+        const param = msg.error?.param ? ` [param=${msg.error.param}]` : "";
         const message =
           msg.error?.message || msg.message || `Sign-Speak realtime event: ${code}`;
         const fatal = msg.fatal !== false || msg.type !== "error";
-        onError({ code, message, fatal });
+        appendDiag("IN <-", `error (${code})`, `${message}${param} fatal=${fatal}`);
+        onError({ code, message: `${message}${param}`, fatal });
         if (fatal || phase === "waiting_admission" || phase === "stopping_awaiting_final") {
           shutdown("error", 4, `WebRTC Error (${code}): ${message}`, "error");
         }
+        return;
       }
+
+      appendDiag(
+        "IN <-",
+        msg.type,
+        `keys=${Object.keys(msg).join(",")}${msg.state ? ` state=${msg.state}` : ""}`
+      );
     },
 
-    requestStop(reason = "Finalizing session (sent slr.stop, awaiting final transcript)...") {
+    requestStop(reason = "Finalizing session (sent slr.stop, awaiting slr.transcript.done up to 20s)...") {
       if (closed) return;
       if (phase === "active_signing") {
         phase = "stopping_awaiting_final";
@@ -455,9 +600,12 @@ export function createRealtimeProtocolController({
           quotaCapTimer = null;
         }
         try {
-          sendJson({ type: "slr.stop" });
+          onStopCapture();
+        } catch {}
+        try {
+          emitClientEvent({ type: "slr.stop" });
         } catch {
-          shutdown("aborted", 4, "Connection closed while stopping.", "idle");
+          shutdown("aborted", 4, "Connection closed while sending slr.stop.", "idle");
           return;
         }
         onStageChange({
@@ -482,12 +630,17 @@ export function createRealtimeProtocolController({
                 "completed",
                 4,
                 isLoopback
-                  ? "Loopback Finalized from Interim Delta · Not a live camera"
-                  : "Session Finalized from Interim Delta",
+                  ? "Loopback Finalized from Interim Delta (20s done timeout) · Not a live camera"
+                  : "Session Finalized from Interim Delta (20s done timeout)",
                 "done"
               );
             } else {
-              shutdown("aborted", 4, "Session ended (no ASL utterance recognized).", "idle");
+              shutdown(
+                "aborted",
+                4,
+                "Timed out (20s) waiting for slr.transcript.done after slr.stop.",
+                "idle"
+              );
             }
           }
         }, finalizeTimeoutMs);
@@ -495,7 +648,7 @@ export function createRealtimeProtocolController({
       }
 
       if (phase === "stopping_awaiting_final") {
-        shutdown("aborted", 4, "Session stopped immediately.", "idle");
+        shutdown("aborted", 4, "Session force-closed by user while awaiting final transcript.", "idle");
         return;
       }
 
@@ -527,7 +680,10 @@ const state = {
   webrtcDc: null,
   webrtcStream: null,
   webrtcController: null,
-  webrtcEndedHandler: null
+  webrtcEndedHandler: null,
+  webrtcCanvasPumpId: null,
+  webrtcRtpStatsTimerId: null,
+  webrtcDiagLines: []
 };
 
 const el = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
@@ -545,6 +701,29 @@ function escapeHtml(str) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
+}
+
+function appendUiDiagLine(rawLine) {
+  const safeLine = redactSecretsInDiagText(rawLine);
+  state.webrtcDiagLines.push(safeLine);
+  if (state.webrtcDiagLines.length > 120) {
+    state.webrtcDiagLines = state.webrtcDiagLines.slice(-120);
+  }
+  const box = el("webrtc-diag-log");
+  if (box) {
+    box.textContent = state.webrtcDiagLines.join("\n");
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+function clearUiDiagLog(placeholder = "") {
+  state.webrtcDiagLines = [];
+  const box = el("webrtc-diag-log");
+  if (box) {
+    box.textContent =
+      placeholder ||
+      "Log cleared — ready for next WebRTC session (zero tokens/keys logged).";
+  }
 }
 
 function updateTelemetry({ endpoint, latencyMs, jobId, modeFlag, quotaDetail }) {
@@ -665,9 +844,7 @@ function refreshLoopbackSelectorUI() {
       costBox.classList.toggle("cost-error", desc.code !== "missing_local_file");
     }
     if (runBtn) {
-      runBtn.disabled = Boolean(state.webrtcController) || desc.code !== "missing_local_file"
-        ? !desc.ok
-        : true;
+      runBtn.disabled = true;
     }
     return;
   }
@@ -896,6 +1073,7 @@ async function checkLocalAssetExists(assetPath, expectedMimePrefix = "video/") {
 
 async function loadSampleVideoPreview(sample) {
   const video = el("patient-video");
+  video.pause();
   video.srcObject = null;
   video.controls = true;
   el("video-stage-label").textContent = "Patient ASL Video Feed";
@@ -1420,12 +1598,32 @@ async function handleTranslateUploadedFile() {
   }
 }
 
-// 9. Live WebRTC Streaming (Real Camera Beta + Multi-Source / Local Blob Loopback Self-Test)
+// 9. Live WebRTC Streaming (Real Camera Beta + Zero-Seek Paused-to-Admitted Loopback Self-Test)
+function stopCanvasPump() {
+  if (state.webrtcCanvasPumpId !== null) {
+    clearInterval(state.webrtcCanvasPumpId);
+    state.webrtcCanvasPumpId = null;
+  }
+}
+
+function stopRtpStatsTimer() {
+  if (state.webrtcRtpStatsTimerId !== null) {
+    clearInterval(state.webrtcRtpStatsTimerId);
+    state.webrtcRtpStatsTimerId = null;
+  }
+}
+
 function teardownWebRtcTransport(restoreSamplePreview = false) {
+  stopCanvasPump();
+  stopRtpStatsTimer();
+
   const video = el("patient-video");
   if (video && state.webrtcEndedHandler) {
     video.removeEventListener("ended", state.webrtcEndedHandler);
     state.webrtcEndedHandler = null;
+  }
+  if (video && !video.srcObject) {
+    video.pause();
   }
 
   if (state.webrtcDc) {
@@ -1479,23 +1677,18 @@ function forceCancelLiveSession(statusLabel = "Idle · Ready", restoreSample = t
 function requestGracefulStopLiveSession() {
   if (state.webrtcController) {
     state.webrtcController.requestStop(
-      "Stopping — sent slr.stop, awaiting final slr.transcript.done..."
+      "Stopping — sent slr.stop, awaiting final slr.transcript.done (up to 20s)..."
     );
   } else {
     forceCancelLiveSession("Live Session Stopped", false);
   }
 }
 
-async function prepareLoopbackMediaStream(video, sourceDescriptor) {
-  if (
-    typeof video.captureStream !== "function" &&
-    typeof video.mozCaptureStream !== "function"
-  ) {
-    throw new Error(
-      "This browser does not support HTMLVideoElement.captureStream(). Open SignIntake MD in desktop Chrome or Edge to run the zero-camera Loopback Self-Test."
-    );
-  }
-
+// Loads loopback clip cleanly at 0.0s in PAUSED state (`loadeddata`) — NEVER plays before session.admitted
+// and NEVER calls `video.currentTime = 0` seek after captureStream is wired!
+// Uses a `<=640px` even-dimension canvas.captureStream(30) bridge (falling back to video.captureStream(30))
+// so Chromium never freezes on paused/blob media elements and 1080p local files stream cleanly at 30fps.
+async function prepareLoopbackMediaStream(video, sourceDescriptor, logMediaNote) {
   let playbackUrl;
   if (sourceDescriptor.isLocalFile) {
     if (!state.loopbackLocalBlobUrl && state.loopbackLocalFile) {
@@ -1515,34 +1708,49 @@ async function prepareLoopbackMediaStream(video, sourceDescriptor) {
     playbackUrl = new URL(sourceDescriptor.clipPath, window.location.origin).href;
   }
 
+  // Freshly reset decoder to 0.0s BEFORE captureStream is ever created (zero post-capture seeking)
+  stopCanvasPump();
+  video.pause();
   video.srcObject = null;
   video.controls = true;
   video.muted = true;
   video.loop = false;
+  video.preload = "auto";
+  video.removeAttribute("src");
+  video.load();
   video.src = playbackUrl;
+  video.load();
 
   await new Promise((resolve, reject) => {
-    if (video.readyState >= 2 && Number.isFinite(video.duration) && video.duration > 0) {
+    const isReady = () =>
+      video.readyState >= 2 && Number.isFinite(video.duration) && video.duration > 0;
+    if (isReady()) {
       resolve();
       return;
     }
-    const onReady = () => {
-      cleanup();
-      resolve();
+    const onLoadedData = () => {
+      if (isReady()) {
+        cleanup();
+        resolve();
+      }
     };
     const onErr = () => {
       cleanup();
-      reject(new Error("Failed loading selected video clip for captureStream(30) loopback."));
+      reject(new Error("Failed decoding first frame of selected video clip."));
     };
     const cleanup = () => {
-      video.removeEventListener("canplay", onReady);
+      video.removeEventListener("loadeddata", onLoadedData);
+      video.removeEventListener("canplay", onLoadedData);
       video.removeEventListener("error", onErr);
     };
-    video.addEventListener("canplay", onReady, { once: true });
+    video.addEventListener("loadeddata", onLoadedData);
+    video.addEventListener("canplay", onLoadedData);
     video.addEventListener("error", onErr, { once: true });
   });
 
-  // Second-layer hard duration fuse right before minting any s8k_cs_ token
+  // Strictly paused at initial frame (0.0s) prior to session.admitted
+  video.pause();
+
   const actualDuration = Number(video.duration);
   const recheck = resolveLoopbackSourceDescriptor({
     sourceKey: sourceDescriptor.key,
@@ -1550,7 +1758,6 @@ async function prepareLoopbackMediaStream(video, sourceDescriptor) {
     detectedDurationSec: actualDuration
   });
   if (!recheck.ok) {
-    video.pause();
     throw new Error(recheck.error);
   }
   if (sourceDescriptor.isLocalFile) {
@@ -1558,16 +1765,104 @@ async function prepareLoopbackMediaStream(video, sourceDescriptor) {
     refreshLoopbackSelectorUI();
   }
 
-  await video.play();
-  const stream =
+  const canvasProbe = document.createElement("canvas");
+  if (typeof canvasProbe.captureStream === "function") {
+    const rawW = video.videoWidth || 640;
+    const rawH = video.videoHeight || 360;
+    const scale = rawW > 640 ? 640 / rawW : 1;
+    canvasProbe.width = Math.max(2, Math.round(rawW * scale) & ~1);
+    canvasProbe.height = Math.max(2, Math.round(rawH * scale) & ~1);
+    const ctx = canvasProbe.getContext("2d");
+    ctx.drawImage(video, 0, 0, canvasProbe.width, canvasProbe.height);
+
+    const canvasStream = canvasProbe.captureStream(30);
+    if (canvasStream && canvasStream.getVideoTracks().length > 0) {
+      logMediaNote(
+        "media.paused_ready",
+        `zero-seek 30fps frame bridge primed while paused at ${video.currentTime.toFixed(2)}s (${
+          canvasProbe.width
+        }x${canvasProbe.height}, ${actualDuration.toFixed(1)}s)`
+      );
+      return {
+        stream: canvasStream,
+        durationSec: actualDuration,
+        startPlaybackOnAdmitted: () => {
+          stopCanvasPump();
+          const drawFrame = () => {
+            if (!video.paused && !video.ended) {
+              try {
+                ctx.drawImage(video, 0, 0, canvasProbe.width, canvasProbe.height);
+              } catch {}
+            }
+          };
+          state.webrtcCanvasPumpId = setInterval(drawFrame, 33);
+          // Play directly from paused 0.0s WITHOUT seeking currentTime!
+          video.play().then(drawFrame).catch((err) => {
+            logMediaNote("media.play_error", err?.message || "video.play() rejected");
+          });
+        }
+      };
+    }
+  }
+
+  if (
+    typeof video.captureStream !== "function" &&
+    typeof video.mozCaptureStream !== "function"
+  ) {
+    throw new Error(
+      "This browser does not support captureStream(). Open SignIntake MD in desktop Chrome or Edge."
+    );
+  }
+
+  const nativeStream =
     typeof video.captureStream === "function"
       ? video.captureStream(30)
       : video.mozCaptureStream(30);
 
-  if (!stream || stream.getVideoTracks().length === 0) {
-    throw new Error("captureStream(30) produced 0 video tracks; verify MP4/WebM codec in Chrome/Edge.");
+  if (!nativeStream || nativeStream.getVideoTracks().length === 0) {
+    throw new Error("captureStream(30) produced 0 video tracks; open in desktop Chrome or Edge.");
   }
-  return { stream, durationSec: actualDuration };
+
+  logMediaNote(
+    "media.paused_ready",
+    `native video.captureStream(30) ready while paused at ${video.currentTime.toFixed(2)}s`
+  );
+  return {
+    stream: nativeStream,
+    durationSec: actualDuration,
+    startPlaybackOnAdmitted: () => {
+      video.play().catch((err) => {
+        logMediaNote("media.play_error", err?.message || "video.play() rejected");
+      });
+    }
+  };
+}
+
+function startOutboundRtpTelemetryProbe(pc) {
+  if (!pc || typeof pc.getStats !== "function") return;
+  stopRtpStatsTimer();
+  let ticks = 0;
+  state.webrtcRtpStatsTimerId = setInterval(async () => {
+    const activeCtrl = state.webrtcController;
+    if (!state.webrtcPc || state.webrtcPc !== pc || !activeCtrl) return;
+    const phase = activeCtrl.getPhase();
+    if (phase !== "active_signing" && phase !== "stopping_awaiting_final") return;
+    ticks += 1;
+    if (ticks > 15) return;
+    try {
+      const stats = await pc.getStats();
+      stats.forEach((report) => {
+        if (report.type === "outbound-rtp" && report.kind === "video") {
+          const frames = report.framesSent ?? report.packetsSent ?? 0;
+          const res =
+            report.frameWidth && report.frameHeight
+              ? ` ${report.frameWidth}x${report.frameHeight}`
+              : "";
+          activeCtrl.logSystemNote("rtp.outbound", `framesSent=${frames}${res}`);
+        }
+      });
+    } catch {}
+  }, 2500);
 }
 
 async function startRealtimeWebRtcSession(mode = "camera") {
@@ -1608,6 +1903,13 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     : "loopback";
   const disclaimerText = isLoopback ? loopbackDesc.disclaimerLabel : "";
 
+  clearUiDiagLog();
+  appendUiDiagLine(
+    `[+0.00s] SYS · session.init · mode=${controllerMode}${
+      isLoopback ? ` (${disclaimerText})` : " (Live Webcam Beta)"
+    }`
+  );
+
   el("start-webcam-btn").disabled = true;
   el("start-loopback-btn").disabled = true;
   el("stop-webcam-btn").classList.remove("hidden");
@@ -1643,22 +1945,27 @@ async function startRealtimeWebRtcSession(mode = "camera") {
   updateWebRtcStageUI({
     step: 1,
     detail: isLoopback
-      ? `Preparing same-origin captureStream(30) (${disclaimerText})...`
-      : "Requesting webcam (640×480 @ 30 fps) & minting 60s s8k_cs_ token...",
+      ? `Loading clip paused at 0.0s (${disclaimerText})...`
+      : "Requesting webcam (640×480 @ 30 fps) & minting 60s ephemeral token...",
     variant: "working"
   });
   setRecognitionStatus(
-    isLoopback ? "Starting Loopback Self-Test..." : "Starting Live Webcam (Beta)...",
+    isLoopback ? "Preparing Paused Loopback Clip..." : "Starting Live Webcam (Beta)...",
     "working"
   );
 
   try {
     let mediaStream;
     let streamDurationSec = 60;
+    let startLoopbackPlayback = () => {};
+
     if (isLoopback) {
-      const prep = await prepareLoopbackMediaStream(video, loopbackDesc);
+      const prep = await prepareLoopbackMediaStream(video, loopbackDesc, (tag, summary) => {
+        appendUiDiagLine(`[+0.05s] SYS · ${tag} · ${summary}`);
+      });
       mediaStream = prep.stream;
       streamDurationSec = prep.durationSec || loopbackDesc.durationSec || 28;
+      startLoopbackPlayback = prep.startPlaybackOnAdmitted;
     } else {
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
@@ -1667,13 +1974,14 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       video.srcObject = mediaStream;
       video.muted = true;
       await video.play();
+      appendUiDiagLine("[+0.10s] SYS · media.webcam_ready · getUserMedia 640x480@30fps active");
     }
     state.webrtcStream = mediaStream;
 
     const requestedModel = el("iris-model-select").value;
     const est = estimateRealtimeWebRtcCost(streamDurationSec, requestedModel);
     const rtModel = est.effectiveModel;
-    setRecognitionStatus("Minting 60s s8k_cs_ token...", "working");
+    setRecognitionStatus("Minting 60s ephemeral token...", "working");
 
     const tokenRes = await fetch("/api/realtime-token", {
       method: "POST",
@@ -1686,10 +1994,14 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     }
 
     const ephemeralSecret = tokenData.clientSecret.value;
+    appendUiDiagLine(
+      `[+0.25s] SYS · token.minted · model=${rtModel} interim=iris.5.glimpse@3Hz (${tokenData.latencyMs}ms, secret redacted)`
+    );
+
     updateTelemetry({
       endpoint: "POST /v1/realtime/client_secrets -> POST /v1/realtime/calls",
       latencyMs: tokenData.latencyMs,
-      jobId: `${ephemeralSecret.slice(0, 11)}... (60s ephemeral)`,
+      jobId: "ephemeral 60s WebRTC session (token hidden)",
       modeFlag: isLoopback
         ? `${disclaimerText} (${rtModel} · est ~$${est.usdFormatted})`
         : `WebRTC Live Camera Beta (${rtModel})`
@@ -1712,7 +2024,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       disclaimerLabel: disclaimerText,
       sendJson: (obj) => {
         if (dc.readyState === "open") {
-          dc.send(JSON.stringify({ event_id: (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `evt_${Date.now()}_${Math.random().toString(36).slice(2)}`), ...obj }));
+          dc.send(JSON.stringify(obj));
         }
       },
       closeTransport: () => {
@@ -1724,21 +2036,33 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       },
       onAdmitted: () => {
         if (isLoopback) {
-          // Restart selected clip from 0.0s right as worker admission completes
-          try {
-            video.currentTime = 0;
-            video.play().catch(() => {});
-          } catch {}
           state.webrtcEndedHandler = () => {
             if (state.webrtcController) {
+              state.webrtcController.logSystemNote(
+                "media.ended",
+                `Clip finished (${streamDurationSec.toFixed(1)}s) -> requesting slr.stop`
+              );
               state.webrtcController.requestStop(
                 `Loopback clip finished (${Math.round(
                   streamDurationSec
-                )}s) — awaiting final slr.transcript.done...`
+                )}s) — awaiting final slr.transcript.done (up to 20s)...`
               );
             }
           };
           video.addEventListener("ended", state.webrtcEndedHandler, { once: true });
+          startLoopbackPlayback();
+          appendUiDiagLine(
+            `[admitted] SYS · media.play_no_seek · video.play() started from ${video.currentTime.toFixed(
+              2
+            )}s`
+          );
+        }
+        startOutboundRtpTelemetryProbe(pc);
+      },
+      onStopCapture: () => {
+        stopCanvasPump();
+        if (isLoopback && video) {
+          video.pause();
         }
       },
       onTranscriptUpdate: ({ text, segments, isFinal, provenance, disclaimerLabel }) => {
@@ -1749,6 +2073,9 @@ async function startRealtimeWebRtcSession(mode = "camera") {
         if (isFinal || text || segments.length > 0) {
           renderTriageOutput(text, segments, provenance, isFinal);
         }
+      },
+      onDiagnosticLog: (entry) => {
+        appendUiDiagLine(entry.line);
       },
       onError: ({ code, message }) => {
         const alertBox = el("clinical-alert-box");
@@ -1761,6 +2088,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     dc.onopen = () => controller.onDataChannelOpen();
     dc.onmessage = (evt) => controller.onDataChannelMessage(evt.data);
     dc.onerror = () => {
+      controller.logSystemNote("datachannel.error", "RTCDataChannel transport error event");
       const alertBox = el("clinical-alert-box");
       alertBox.textContent = "WebRTC DataChannel transport error.";
       alertBox.classList.remove("hidden");
@@ -1795,12 +2123,16 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     });
 
     if (!sdpRes.ok) {
-      const errTxt = await sdpRes.text();
+      const errTxt = redactSecretsInDiagText(await sdpRes.text());
       throw new Error(`POST /v1/realtime/calls failed (${sdpRes.status}): ${errTxt.slice(0, 180)}`);
     }
 
     const answerSdp = await sdpRes.text();
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    controller.logSystemNote(
+      "sdp.connected",
+      `POST /v1/realtime/calls 200 (${Date.now() - sdpStarted}ms)`
+    );
 
     updateTelemetry({
       endpoint: "POST /v1/realtime/calls (WebRTC Connected · Awaiting Admission)",
@@ -1810,15 +2142,17 @@ async function startRealtimeWebRtcSession(mode = "camera") {
         : `WebRTC Live Camera Beta (${rtModel})`
     });
   } catch (err) {
+    const safeMsg = redactSecretsInDiagText(err.message);
+    appendUiDiagLine(`[error] SYS · session.failed · ${safeMsg}`);
     teardownWebRtcTransport(!isLoopback);
     updateWebRtcStageUI({
       step: 1,
-      detail: `WebRTC failed: ${err.message}`,
+      detail: `WebRTC failed: ${safeMsg}`,
       variant: "error"
     });
     setRecognitionStatus("WebRTC Blocked / Failed", "error");
     const alertBox = el("clinical-alert-box");
-    alertBox.textContent = `WebRTC error: ${err.message}`;
+    alertBox.textContent = `WebRTC error: ${safeMsg}`;
     alertBox.classList.remove("hidden");
   }
 }
@@ -2092,6 +2426,19 @@ function bindEvents() {
     el("toggle-diagnostics-btn").setAttribute("aria-expanded", hidden ? "false" : "true");
   });
 
+  el("copy-rtc-log-btn").addEventListener("click", async () => {
+    const text = el("webrtc-diag-log")?.textContent || "";
+    await navigator.clipboard.writeText(redactSecretsInDiagText(text));
+    const btn = el("copy-rtc-log-btn");
+    const orig = btn.textContent;
+    btn.textContent = "Copied!";
+    setTimeout(() => {
+      btn.textContent = orig;
+    }, 1400);
+  });
+
+  el("clear-rtc-log-btn").addEventListener("click", () => clearUiDiagLog());
+
   el("iris-model-select").addEventListener("change", () => {
     refreshLoopbackSelectorUI();
   });
@@ -2107,6 +2454,7 @@ function bindEvents() {
       }
     } else if (state.loopbackLocalBlobUrl && state.loopbackLocalFile) {
       const video = el("patient-video");
+      video.pause();
       video.srcObject = null;
       video.src = state.loopbackLocalBlobUrl;
       el("video-stage-label").textContent = LOOPBACK_DISCLAIMER_LOCAL;
@@ -2132,7 +2480,6 @@ function bindEvents() {
       return;
     }
 
-    // Immediate 25 MB & MIME check before probing metadata
     const prelim = resolveLoopbackSourceDescriptor({
       sourceKey: "local-file",
       localFile: file,
@@ -2165,6 +2512,7 @@ function bindEvents() {
         alertBox.classList.remove("hidden");
       } else {
         const video = el("patient-video");
+        video.pause();
         video.srcObject = null;
         video.controls = true;
         video.src = blobUrl;
@@ -2213,6 +2561,7 @@ function bindEvents() {
     el("run-upload-btn").disabled = !file;
     if (file) {
       const video = el("patient-video");
+      video.pause();
       video.srcObject = null;
       video.src = URL.createObjectURL(file);
       el("video-stage-label").textContent = "Uploaded ASL Clip Preview";

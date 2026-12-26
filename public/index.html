@@ -197,7 +197,7 @@
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, connects WebRTC (<code>POST /v1/realtime/calls</code>), waits for <code>session.admitted</code> before sending <code>slr.start</code>, and awaits <code>slr.transcript.done</code> after <code>slr.stop</code>.
+            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, connects WebRTC (<code>POST /v1/realtime/calls</code>), keeps clip paused at <code>0.0s</code> until <code>session.admitted</code>, sends unique <code>event_id</code> on <code>slr.start</code> / <code>slr.stop</code>, and awaits <code>slr.transcript.done</code>.
           </p>
 
           <div class="live-mode-split">
@@ -272,6 +272,18 @@
                 Stop &amp; Finalize Session
               </button>
             </div>
+          </div>
+
+          <!-- v1.4.2 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
+          <div id="webrtc-diag-panel" class="webrtc-diag-panel" role="region" aria-label="WebRTC DataChannel Event Diagnostics">
+            <div class="webrtc-diag-header">
+              <span class="diag-label">sign-speak-events DataChannel &amp; RTP Frame Log (Zero Tokens Logged)</span>
+              <div class="webrtc-diag-actions">
+                <button type="button" id="copy-rtc-log-btn" class="btn-link">Copy Log</button>
+                <button type="button" id="clear-rtc-log-btn" class="btn-link">Clear</button>
+              </div>
+            </div>
+            <pre id="webrtc-diag-log" class="webrtc-diag-log" tabindex="0">Ready — DataChannel packets (event_id, session.admitted, slr.started, deltas, slr.transcript.done) and outbound RTP framesSent will appear here.</pre>
           </div>
         </div>
       </div>
