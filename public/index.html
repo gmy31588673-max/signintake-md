@@ -197,7 +197,7 @@
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, attaches direct <code>video.captureStream(30)</code> to a verified <code>RTCRtpSender</code> while paused at <code>0.0s</code>, plays on <code>session.admitted</code> without seeking, monitors outbound <code>framesSent</code> (with 3s auto-<code>replaceTrack</code> fallback), and awaits <code>slr.transcript.done</code>.
+            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, starts <code>video.play()</code> before <code>video.captureStream(30)</code>, negotiates official Sign-Speak <code>m=audio</code> + <code>m=video (sendonly)</code> SDP order, logs all <code>outbound-rtp</code> entries &amp; media state, and awaits <code>slr.transcript.done</code>.
           </p>
 
           <div class="live-mode-split">
@@ -274,7 +274,7 @@
             </div>
           </div>
 
-          <!-- v1.4.3 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
+          <!-- v1.4.4 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
           <div id="webrtc-diag-panel" class="webrtc-diag-panel" role="region" aria-label="WebRTC DataChannel Event Diagnostics">
             <div class="webrtc-diag-header">
               <span class="diag-label">sign-speak-events DataChannel &amp; RTP Frame Log (Zero Tokens Logged)</span>
