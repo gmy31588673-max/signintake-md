@@ -1712,7 +1712,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       disclaimerLabel: disclaimerText,
       sendJson: (obj) => {
         if (dc.readyState === "open") {
-          dc.send(JSON.stringify(obj));
+          dc.send(JSON.stringify({ event_id: (globalThis.crypto?.randomUUID ? globalThis.crypto.randomUUID() : `evt_${Date.now()}_${Math.random().toString(36).slice(2)}`), ...obj }));
         }
       },
       closeTransport: () => {
