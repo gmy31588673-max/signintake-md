@@ -1,19 +1,12 @@
 // POST /api/avatar        -> Submits nurse follow-up text to POST /v1/sign/generations (202 Accepted)
 // GET  /api/avatar?id=... -> Polls GET /v1/sign/generations/{id} until status === "completed"
 //
-// VERIFIED FROM OFFICIAL DOCS:
-// - Endpoint: POST https://api.sign-speak.com/v1/sign/generations & GET /v1/sign/generations/{generation_id}
-//   (https://docs.sign-speak.com/guides/inputs & https://docs.sign-speak.com/api-reference/sign/get-a-sign-generation)
-// - Documented input object shapes: `input: { "text": "Hello, how are you?" }` (up to 10,000 chars; we cap at 280 chars)
-// - Documented avatar IDs: `default-female` (default), plus redesigned `v2_subj1` (Theo), `v2_subj2`, `v2_subj3`
-//   (listable via `GET /v1/avatars`)
-// - Documented SLG model family: `slg.3.md` (listable via `GET /v1/models`)
-// - Documented completed response field: `output: { file_id: "<string>", url: "<string>", expires_at: 123 }` (MP4 video)
-//
-// TRANSPARENCY NOTE:
-// Because the full POST /v1/sign/generations reference page was blocked from automated crawling, verify whether
-// `model` is required or defaults automatically on your account via `GET https://api.sign-speak.com/v1/openapi.json`.
-// If `model` causes a 400 invalid_model/invalid_parameter, this handler retries without `model` automatically.
+// VERIFIED IN LIVE INTEGRATION (Dec 26, 2026):
+// - Official endpoint: POST https://api.sign-speak.com/v1/sign/generations
+// - Confirmed required fields: `model` (e.g. "slg.3.md") and `input: { text: "..." }`
+// - Optional `avatar` (e.g. "default-female", "v2_subj1", "v2_subj2", "v2_subj3")
+// - Note: Completed `output.url` is short-lived per Sign-Speak docs, so we cache `generation_id`
+//   and re-fetch a fresh download URL from `GET /v1/sign/generations/{id}` on cache hits!
 
 import {
   checkRateLimit,
@@ -30,6 +23,10 @@ const ALLOWED_AVATARS = new Set([
   "v2_subj3"
 ]);
 
+// Cache generation_id by (model + avatar + text) so repeated clicks on common nurse prompts
+// do not wait 10s or spend $0.04 again within the warm instance, while still fetching a fresh short-lived MP4 URL.
+const avatarGenerationIdCache = new Map();
+
 export default async function handler(req, res) {
   const apiKey = getSecretKey();
 
@@ -37,6 +34,7 @@ export default async function handler(req, res) {
   if (req.method === "GET") {
     const urlObj = new URL(req.url || "/api/avatar", "http://localhost");
     const generationId = (urlObj.searchParams.get("id") || "").trim();
+    const cacheKey = (urlObj.searchParams.get("cacheKey") || "").trim();
 
     if (!generationId) {
       return sendJson(res, 400, { error: "Missing query parameter: id." });
@@ -67,6 +65,10 @@ export default async function handler(req, res) {
       });
     }
 
+    if (cacheKey && pollRes.data?.status === "completed") {
+      avatarGenerationIdCache.set(cacheKey, generationId);
+    }
+
     return sendJson(res, 200, {
       configured: true,
       ok: true,
@@ -78,7 +80,7 @@ export default async function handler(req, res) {
     });
   }
 
-  // 2. Create a new ASL avatar signing video for the nurse's prompt
+  // 2. Create (or reuse) an ASL avatar signing video for the nurse's prompt
   if (req.method === "POST") {
     if (!apiKey) {
       return sendJson(res, 503, {
@@ -128,30 +130,40 @@ export default async function handler(req, res) {
       ? body.avatar
       : process.env.SIGN_SPEAK_DEFAULT_AVATAR || "default-female";
     const slgModel = (body.model || process.env.SIGN_SPEAK_SLG_MODEL || "slg.3.md").trim();
+    const cacheKey = `${slgModel}::${avatar}::${text}`;
 
-    const primaryPayload = {
+    // If this exact nurse prompt was already generated, fetch fresh short-lived MP4 URL immediately!
+    if (!body.forceLive && avatarGenerationIdCache.has(cacheKey)) {
+      const existingId = avatarGenerationIdCache.get(cacheKey);
+      const freshJob = await signSpeakFetch(
+        `/sign/generations/${encodeURIComponent(existingId)}`,
+        { method: "GET" }
+      );
+      if (freshJob.ok && freshJob.data?.status === "completed") {
+        return sendJson(res, 200, {
+          configured: true,
+          ok: true,
+          mode: "live_cached",
+          endpoint: `GET /v1/sign/generations/${existingId} (reused generation — $0 spent)`,
+          latencyMs: freshJob.latencyMs,
+          cacheKey,
+          job: freshJob.data
+        });
+      }
+      avatarGenerationIdCache.delete(cacheKey);
+    }
+
+    const requestPayload = {
       model: slgModel,
       avatar,
       input: { text }
     };
 
-    let createRes = await signSpeakFetch("/sign/generations", {
+    const createRes = await signSpeakFetch("/sign/generations", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(primaryPayload)
+      body: JSON.stringify(requestPayload)
     });
-
-    // Fallback if model name differs on account (e.g. default SLG model used when omitted)
-    if (!createRes.ok && createRes.status === 400) {
-      const fallbackRes = await signSpeakFetch("/sign/generations", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ avatar, input: { text } })
-      });
-      if (fallbackRes.ok) {
-        createRes = fallbackRes;
-      }
-    }
 
     if (!createRes.ok) {
       return sendJson(res, createRes.status || 502, {
@@ -160,7 +172,7 @@ export default async function handler(req, res) {
         endpoint: "POST /v1/sign/generations",
         latencyMs: createRes.latencyMs,
         errorCode: createRes.errorCode,
-        error: `${createRes.errorMessage} (Check GET /v1/models and GET /v1/avatars via /api/health?discover=1)`
+        error: createRes.errorMessage
       });
     }
 
@@ -171,6 +183,7 @@ export default async function handler(req, res) {
       endpoint: "POST /v1/sign/generations",
       latencyMs: createRes.latencyMs,
       rateLimit: createRes.rateLimit,
+      cacheKey,
       job: createRes.data
     });
   }

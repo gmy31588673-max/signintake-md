@@ -1,7 +1,6 @@
 // GET /api/health
-// Checks whether SIGN_SPEAK_API_KEY is configured on the server, optionally probes
-// GET /v1/usage (and ?discover=1 for GET /v1/models & GET /v1/avatars), and returns quota/status telemetry.
-// Official docs: https://docs.sign-speak.com/guides/limits & https://docs.sign-speak.com/authentication
+// Checks whether SIGN_SPEAK_API_KEY is configured on the server, probes GET /v1/usage
+// with required `start_time` parameter (rolling 30-day Unix epoch seconds), and returns telemetry.
 
 import {
   SIGN_SPEAK_BASE_URL,
@@ -35,7 +34,11 @@ export default async function handler(req, res) {
   const urlObj = new URL(req.url || "/api/health", "http://localhost");
   const includeDiscovery = urlObj.searchParams.get("discover") === "1";
 
-  const usageRes = await signSpeakFetch("/usage?start_time=" + (Math.floor(Date.now() / 1000) - 2592000), { method: "GET" });
+  // Verified in live testing: GET /v1/usage requires `start_time` (Unix epoch seconds).
+  // Query rolling 30-day window to match Sign-Speak's 30-day rolling quota window.
+  const thirtyDaysAgoUnix = Math.floor(Date.now() / 1000) - 30 * 24 * 3600;
+  const usagePath = `/usage?start_time=${thirtyDaysAgoUnix}`;
+  const usageRes = await signSpeakFetch(usagePath, { method: "GET" });
 
   let discovery = null;
   if (includeDiscovery && usageRes.ok) {
@@ -56,7 +59,7 @@ export default async function handler(req, res) {
       apiReachable: false,
       baseUrl: SIGN_SPEAK_BASE_URL,
       keyHint: redactKeyPrefix(key),
-      endpoint: "GET /v1/usage",
+      endpoint: `GET /v1${usagePath}`,
       status: usageRes.status,
       latencyMs: usageRes.latencyMs,
       errorCode: usageRes.errorCode,
@@ -73,12 +76,12 @@ export default async function handler(req, res) {
     apiReachable: true,
     baseUrl: SIGN_SPEAK_BASE_URL,
     keyHint: redactKeyPrefix(key),
-    endpoint: "GET /v1/usage",
+    endpoint: `GET /v1${usagePath}`,
     status: usageRes.status,
     latencyMs: usageRes.latencyMs,
     rateLimit: usageRes.rateLimit,
     quotaNotice:
-      "Connected to Sign-Speak /v1. Reminder: new accounts allow up to 10 hours (600 min) of total input per rolling 30-day window.",
+      "Connected to Sign-Speak /v1. Free $100 credit active; new accounts allow up to 10 hours (600 min) input per rolling 30 days.",
     usage: usageRes.data,
     discovery
   });

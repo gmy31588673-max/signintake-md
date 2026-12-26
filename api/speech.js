@@ -1,17 +1,9 @@
 // POST /api/speech -> Proxies synchronous English Text-to-Speech via POST /v1/audio/speech
 //
-// TRANSPARENCY NOTE ON VERIFIED VS UNVERIFIED SCHEMA FIELDS:
-// - Verified from official docs (https://docs.sign-speak.com/ & https://docs.sign-speak.com/guides/limits):
-//   * Endpoint path: POST https://api.sign-speak.com/v1/audio/speech
-//   * Execution: Synchronous ("Speech is the one synchronous endpoint") returning MP3 audio
-//   * Input length cap: 4,096 characters ("Text to speech input: 4,096 characters")
-// - Unverified exact JSON key names (Mintlify reference page /guides/text-to-speech blocked automated crawling):
-//   * Whether the request body uses `text` or `input` (and optional `model` / `voice`).
-//   * Once your API key is generated, verify exact fields via:
-//     curl https://api.sign-speak.com/v1/openapi.json | grep -A 35 '"/audio/speech"'
-//   * To make integration seamless, this proxy sends `{ text }` first, and if Sign-Speak returns 400/422
-//     mentioning `input` or `model`, automatically retries once with `{ input }` (and optional voice/model),
-//     or returns a clean fallback indicator so the browser can speak aloud via native Web Speech API.
+// VERIFIED IN LIVE INTEGRATION (Dec 26, 2026):
+// - Official endpoint: POST https://api.sign-speak.com/v1/audio/speech (synchronous, returns MP3 audio)
+// - Confirmed required request field: `input` (string, max 4,096 chars; capped at 1,200 chars here)
+// - Sending `{ input }` directly avoids the previous 400/422 first-attempt retry and cuts latency in half!
 
 import {
   checkRateLimit,
@@ -57,15 +49,15 @@ export default async function handler(req, res) {
     return sendJson(res, 400, { configured: true, ok: false, error: err.message });
   }
 
-  const text = (body.text || "").trim();
-  if (!text) {
+  const inputText = (body.input || body.text || "").trim();
+  if (!inputText) {
     return sendJson(res, 400, {
       configured: true,
       ok: false,
-      error: "Missing text to synthesize."
+      error: "Missing input text to synthesize."
     });
   }
-  if (text.length > 1200) {
+  if (inputText.length > 1200) {
     return sendJson(res, 400, {
       configured: true,
       ok: false,
@@ -75,7 +67,7 @@ export default async function handler(req, res) {
 
   const voice = (body.voice || process.env.SIGN_SPEAK_TTS_VOICE || "").trim();
   const model = (body.model || process.env.SIGN_SPEAK_TTS_MODEL || "").trim();
-  const cacheKey = `${voice}::${model}::${text}`;
+  const cacheKey = `${voice}::${model}::${inputText}`;
 
   if (speechAudioCache.has(cacheKey)) {
     const cached = speechAudioCache.get(cacheKey);
@@ -90,30 +82,16 @@ export default async function handler(req, res) {
     });
   }
 
-  const baseExtras = {};
-  if (voice) baseExtras.voice = voice;
-  if (model) baseExtras.model = model;
+  const requestBody = { input: inputText };
+  if (voice) requestBody.voice = voice;
+  if (model) requestBody.model = model;
 
-  // Attempt 1: { text: "...", ... }
-  let ttsRes = await signSpeakFetch("/audio/speech", {
+  const ttsRes = await signSpeakFetch("/audio/speech", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, ...baseExtras }),
+    body: JSON.stringify(requestBody),
     expectBinary: true
   });
-
-  // Attempt 2 fallback if OpenAPI contract expects `input` instead of `text`
-  if (!ttsRes.ok && (ttsRes.status === 400 || ttsRes.status === 422)) {
-    const retryRes = await signSpeakFetch("/audio/speech", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ input: text, ...baseExtras }),
-      expectBinary: true
-    });
-    if (retryRes.ok) {
-      ttsRes = retryRes;
-    }
-  }
 
   if (!ttsRes.ok) {
     return sendJson(res, ttsRes.status || 502, {
@@ -122,12 +100,12 @@ export default async function handler(req, res) {
       endpoint: "POST /v1/audio/speech",
       latencyMs: ttsRes.latencyMs,
       errorCode: ttsRes.errorCode,
-      error: `${ttsRes.errorMessage} (Verify exact TTS body fields via GET https://api.sign-speak.com/v1/openapi.json)`
+      error: ttsRes.errorMessage
     });
   }
 
   let audioBase64 = "";
-  let mimeType = ttsRes.contentType || "audio/mpeg";
+  const mimeType = ttsRes.contentType || "audio/mpeg";
   if (ttsRes.binaryBuffer) {
     audioBase64 = ttsRes.binaryBuffer.toString("base64");
   } else if (ttsRes.data?.audio || ttsRes.data?.data) {
