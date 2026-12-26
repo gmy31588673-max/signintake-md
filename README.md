@@ -1,4 +1,4 @@
-# SignIntake MD (v1.4)
+# SignIntake MD (v1.4.1)
 
 **First-10-Minute Bidirectional ASL-to-English & Signing-Avatar Urgent & ER Triage Workstation**  
 Built for **The IRIS 5 Hackathon: Build with Sign-Speak** (`https://www.sign-speak.com/hackathon`).
@@ -9,7 +9,7 @@ Built for **The IRIS 5 Hackathon: Build with Sign-Speak** (`https://www.sign-spe
   - **Short ASL Clip Upload (`<= 25 MB`)**: Supports both inline Base64 and two-step `POST /v1/files` (`purpose=input` before `file`).
   - **WebRTC Real-Time Streaming (`POST /v1/realtime/client_secrets` -> `POST /v1/realtime/calls`)**:
     - **Real Camera Stream (Beta)**: `640x480 @ 30 fps` webcam triage for native ASL signers.
-    - **Zero-Camera Loopback Self-Test**: Streams same-origin `/clips/cdc-emergency-redflags-28s.mp4` via `HTMLVideoElement.captureStream(30)` after waiting for `session.admitted` and finalizing on `slr.transcript.done`, explicitly labeled `Loopback Self-Test · CDC Public Domain · Not a live camera`.
+    - **Multi-Source Zero-Camera Loopback Self-Test (`captureStream(30)`)**: Switch between Sample 1, Sample 2, Sample 3, or **any Local Unseen `.mp4`/`.webm` File** (browser-only `blob:` stream, never uploaded to server storage, guarded by `<= 60s` & `<= 25 MB` quota fuses and live credit estimator), waiting for `session.admitted` and finalizing on `slr.transcript.done`, explicitly labeled `Loopback Self-Test · CDC Public Domain · Not a live camera` or `Loopback Self-Test · Local Unseen File · Not a live camera`.
 - **Nurse Triage Console (Right Station)**:
   - **Negation-Aware Literal Clinical Extraction (P0 / P1 / P2)**: Extracts emergency red flags (respiratory distress, chest pain, altered mental status, cyanosis, FAST stroke signs, seizure/syncope/concussion, airway anaphylaxis, severe bleeding), standard urgent-care complaints (GI, ENT, headache, body aches, fracture/sprain), and high-risk clinical context (pregnancy, diabetes, hypertension, cardiac, asthma) with clause-level coordinated negation and post-position ASL negation (`none / gone / resolved`).
   - **Deaf Patient Safety Read-Back Gate**: Requires patient confirmation before handoff; flagging an error warns the nurse to summon a Certified Deaf Interpreter (CDI).
