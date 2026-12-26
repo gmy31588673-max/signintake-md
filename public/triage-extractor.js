@@ -1,11 +1,5 @@
-// Deterministic, Zero-Hallucination Clinical Intake Field Extractor
-// with Negation Awareness ("no fever", "denies chest pain") & Patient Read-Back Verification.
-//
-// DESIGN RULE (Strict Medical Grounding):
-// 1. Never invent, guess, or extrapolate symptoms, body sites, allergies, or durations that do not
-//    literally appear in the English recognition transcript + patient's explicit UI selectors.
-// 2. Detect negated mentions ("no fever", "not dizzy", "without chest pain") so negated symptoms are
-//    NEVER falsely flagged as active Red-Flag alerts!
+// Deterministic, Zero-Hallucination Clinical Intake Field Extractor (v1.2)
+// with Negation Awareness ("no fever", "denies chest pain") & Infectious/Isolation Context Support.
 
 const NEGATION_PREFIX_REGEX =
   /\b(?:no|not|never|without|denies|denied|free of|rule out|don'?t have|do not have|doesn'?t have)\s+(?:[a-z]+\s+){0,3}$/i;
@@ -13,7 +7,6 @@ const NEGATION_PREFIX_REGEX =
 function isNegatedInContext(fullText, matchIndex) {
   const start = Math.max(0, matchIndex - 42);
   const precedingWindow = fullText.slice(start, matchIndex);
-  // Stop negation scope across sentence boundaries
   const lastBoundary = Math.max(
     precedingWindow.lastIndexOf("."),
     precedingWindow.lastIndexOf(","),
@@ -36,7 +29,7 @@ const BODY_LOCATION_PATTERNS = [
   { label: "Skin / Surface", regex: /\b(skin|rash|cut|wound|burn|burns|bleeding)\b/gi }
 ];
 
-const SYMPTOM_PATTERNS = [
+const SYMPTOM_AND_CLINICAL_PATTERNS = [
   {
     label: "Trouble breathing / Shortness of breath",
     regex: /\b(trouble breathing|short of breath|shortness of breath|can'?t breathe|hard to breathe)\b/gi,
@@ -45,6 +38,16 @@ const SYMPTOM_PATTERNS = [
   {
     label: "Chest pain / Chest pressure",
     regex: /\b(chest (?:feels )?(?:tight|tightness|pain|pressure|hurts)|pain or pressure in the chest)\b/gi,
+    redFlag: true
+  },
+  {
+    label: "COVID-19 / Infectious Home Isolation",
+    regex: /\b(covid-?19|coronavirus|separate from everyone else|isolate|quarantine)\b/gi,
+    redFlag: false
+  },
+  {
+    label: "Radiation / Hazmat Emergency Exposure",
+    regex: /\b(radiation emergency|chemical smoke|hazmat)\b/gi,
     redFlag: true
   },
   {
@@ -64,7 +67,7 @@ const SYMPTOM_PATTERNS = [
   },
   {
     label: "Burning / Acute irritation",
-    regex: /\b(throat burns|chemical smoke|radiation emergency)\b/gi,
+    regex: /\b(throat burns)\b/gi,
     redFlag: true
   },
   {
@@ -103,12 +106,11 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
     };
   }
 
-  // 1. Symptoms & Negation-Aware Red Flags
-  const activeSymptoms = [];
+  const activeFindings = [];
   const negatedFindings = [];
   const redFlags = [];
 
-  for (const item of SYMPTOM_PATTERNS) {
+  for (const item of SYMPTOM_AND_CLINICAL_PATTERNS) {
     const matches = [...clean.matchAll(item.regex)];
     if (matches.length === 0) continue;
 
@@ -117,9 +119,13 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
     const negated = isNegatedInContext(clean, first.index ?? 0);
 
     if (negated) {
-      negatedFindings.push(`Denies / No ${item.label.toLowerCase()} ("...${clean.slice(Math.max(0, (first.index ?? 0) - 12), (first.index ?? 0) + phrase.length).trim()}")`);
+      negatedFindings.push(
+        `Denies / No ${item.label.toLowerCase()} ("...${clean
+          .slice(Math.max(0, (first.index ?? 0) - 12), (first.index ?? 0) + phrase.length)
+          .trim()}")`
+      );
     } else {
-      activeSymptoms.push(`${item.label} ("${phrase}")`);
+      activeFindings.push(`${item.label} ("${phrase}")`);
       if (item.redFlag) {
         redFlags.push(`${item.label} ("${phrase}")`);
       }
@@ -128,12 +134,12 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
 
   const firstSentence = clean.split(/(?<=[.!?])\s+/)[0] || clean;
   let chiefComplaint;
-  if (activeSymptoms.length > 0) {
+  if (activeFindings.length > 0) {
     const negSuffix =
       negatedFindings.length > 0 ? ` | Pertinent negatives: ${negatedFindings.join("; ")}` : "";
     chiefComplaint = {
       extracted: true,
-      value: `${activeSymptoms.join("; ")}${negSuffix}`
+      value: `${activeFindings.join("; ")}${negSuffix}`
     };
   } else if (negatedFindings.length > 0) {
     chiefComplaint = {
@@ -143,11 +149,10 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
   } else {
     chiefComplaint = {
       extracted: false,
-      value: `No symptom keyword auto-extracted — verbatim opening: "${firstSentence}"`
+      value: `Verbatim statement (no clinical keyword matched): "${firstSentence}"`
     };
   }
 
-  // 2. Anatomical / Body Location
   const matchedLocations = [];
   for (const loc of BODY_LOCATION_PATTERNS) {
     const matches = [...clean.matchAll(loc.regex)];
@@ -160,7 +165,6 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
       ? { extracted: true, value: matchedLocations.join(", ") }
       : { extracted: false, value: "Not stated in transcript (refer to verbatim text)" };
 
-  // 3. Duration / Onset
   const durationMatches = [...clean.matchAll(DURATION_REGEX)].map((m) => m[1].trim());
   const uniqueDurations = [...new Set(durationMatches)];
   const durationOnset =
@@ -168,7 +172,6 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
       ? { extracted: true, value: uniqueDurations.join("; ") }
       : { extracted: false, value: "Not stated in transcript (ask onset follow-up)" };
 
-  // 4. Allergies
   let allergies = {
     extracted: false,
     value: "Not stated in transcript (verify with ASL Allergy Prompt)"
@@ -190,7 +193,6 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
     redFlags.push(`Reported allergy: ${substance}`);
   }
 
-  // 5. Pain Severity (Transcript mention + explicit Patient Visual Pain Scale)
   const transcriptPainMatch = clean.match(
     /\bpain(?:\s+is|\s+level)?\s+(\d{1,2})\s*(?:out of 10|\/10)\b/i
   );
