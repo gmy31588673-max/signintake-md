@@ -1,35 +1,35 @@
-# SignIntake MD
+# SignIntake MD (v1.4)
 
-**Bidirectional ASL-to-English & Signing-Avatar Urgent Care Triage Workstation**  
+**First-10-Minute Bidirectional ASL-to-English & Signing-Avatar Urgent & ER Triage Workstation**  
 Built for **The IRIS 5 Hackathon: Build with Sign-Speak** (`https://www.sign-speak.com/hackathon`).
 
-## Features
+## Core Capabilities
 - **Patient ASL Intake (Left Station)**:
-  - Instant one-click U.S. CDC Public-Domain ASL medical samples (17 U.S.C. § 105) with server-side quota caching.
-  - Short ASL clip upload (`<= 25 MB`) supporting both inline Base64 and two-step `POST /v1/files` (`purpose=input` before `file`).
-  - Live browser WebRTC streaming (`640x480 @ 30 fps`) over `POST /v1/realtime/calls` using a 60-second single-use `s8k_cs_...` token minted by `/api/realtime-token`.
+  - **Public-Domain CDC ASL Samples (`17 U.S.C. § 105`)**: 3 clinical contrast benchmarks (Emergency Red-Flag Quartet, Home Isolation Guidance, and Zero-Symptom Handwashing Control) with server-side quota caching and one-click `iris.5.glimpse` vs. `iris.5.gaze` side-by-side comparison.
+  - **Short ASL Clip Upload (`<= 25 MB`)**: Supports both inline Base64 and two-step `POST /v1/files` (`purpose=input` before `file`).
+  - **WebRTC Real-Time Streaming (`POST /v1/realtime/client_secrets` -> `POST /v1/realtime/calls`)**:
+    - **Real Camera Stream (Beta)**: `640x480 @ 30 fps` webcam triage for native ASL signers.
+    - **Zero-Camera Loopback Self-Test**: Streams same-origin `/clips/cdc-emergency-redflags-28s.mp4` via `HTMLVideoElement.captureStream(30)` after waiting for `session.admitted` and finalizing on `slr.transcript.done`, explicitly labeled `Loopback Self-Test · CDC Public Domain · Not a live camera`.
 - **Nurse Triage Console (Right Station)**:
-  - Zero-hallucination structured clinical intake fields extracted strictly from verbatim English recognition text + optional 0–10 visual pain scale.
-  - Click-to-seek timestamped segments (`segments[]`) and `.vtt` caption export.
-  - Nurse audio readout (`POST /v1/audio/speech`) and ASL Signing Avatar follow-up replies (`POST /v1/sign/generations`).
-- **Transparent Demo Mode**:
-  - Opens cleanly even before `SIGN_SPEAK_API_KEY` is configured, clearly labeling preset sample transcripts as **DEMO DATA** without ever faking live API calls.
+  - **Negation-Aware Literal Clinical Extraction (P0 / P1 / P2)**: Extracts emergency red flags (respiratory distress, chest pain, altered mental status, cyanosis, FAST stroke signs, seizure/syncope/concussion, airway anaphylaxis, severe bleeding), standard urgent-care complaints (GI, ENT, headache, body aches, fracture/sprain), and high-risk clinical context (pregnancy, diabetes, hypertension, cardiac, asthma) with clause-level coordinated negation and post-position ASL negation (`none / gone / resolved`).
+  - **Deaf Patient Safety Read-Back Gate**: Requires patient confirmation before handoff; flagging an error warns the nurse to summon a Certified Deaf Interpreter (CDI).
+  - **Nurse Audio Readout (`POST /v1/audio/speech`) & ASL Signing Avatar Replies (`POST /v1/sign/generations`)**: 4 concise ER triage quick prompts + live custom ASL generation.
 
-## Recommended Quota-Saving Step: Trim 15s Public-Domain Clips
-The default Wikimedia Commons URLs point to full 2–3 minute CDC public-domain videos. To ensure live `POST /v1/sign/translations` runs consume only ~15 seconds of your 10-hour rolling 30-day input quota, place 15–18s trimmed MP4 clips in `public/clips/`:
+## Public-Domain CDC Clip Preparation (`public/clips/`)
+To protect your 10-hour rolling 30-day Sign-Speak input quota, place trimmed 15–28s CDC public-domain MP4 clips in `public/clips/`:
 
 ```bash
 mkdir -p public/clips
+ffmpeg -ss 00:01:00 -to 00:01:28 -i "https://upload.wikimedia.org/wikipedia/commons/0/03/ASL_Video_Series-_When_to_Get_Medical_Care_for_COVID-19.webm" -vf scale=640:-2 -c:v libx264 -an public/clips/cdc-emergency-redflags-28s.mp4
 ffmpeg -ss 00:00:08 -to 00:00:26 -i "https://upload.wikimedia.org/wikipedia/commons/9/99/ASL_Video_Series-_Caring_for_Someone_at_Home_Who_May_Have_COVID-19.webm" -vf scale=640:-2 -c:v libx264 -an public/clips/cdc-symptom-care-18s.mp4
 ffmpeg -ss 00:00:06 -to 00:00:21 -i "https://upload.wikimedia.org/wikipedia/commons/4/47/ASL_Video_Series-_What_You_Need_to_Know_About_Handwashing.webm" -vf scale=640:-2 -c:v libx264 -an public/clips/cdc-handwashing-15s.mp4
-ffmpeg -ss 00:00:05 -to 00:00:21 -i "https://upload.wikimedia.org/wikipedia/commons/e/e5/Protective_Actions_for_Radiation_Emergencies_-_Get_Inside,_Stay_Inside,_Stay_Tuned_(ASL).webm" -vf scale=640:-2 -c:v libx264 -an public/clips/cdc-emergency-16s.mp4
 ```
 
-`public/app.js` automatically detects `/clips/*.mp4` when present and uses them for live API translation!
-
-## Deploy on Vercel (Free Hobby Tier)
-1. Push this repository to GitHub (confirm `.env` is excluded by `.gitignore`).
-2. Import the repository in Vercel (`Framework Preset: Other`).
-3. In **Vercel Project Settings -> Environment Variables**, add:
-   - `SIGN_SPEAK_API_KEY` = `s8k_sk_...` (your server secret key from `https://client.sign-speak.com`)
-4. Deploy and keep the deployment live through **January 5, 2027**.
+## Verification & Deployment (Vercel Free Hobby Tier)
+1. Run syntax check and unit tests locally:
+   ```bash
+   npm run check && npm test
+   ```
+2. Push to GitHub (confirm `.env` is excluded by `.gitignore`).
+3. In **Vercel Project Settings -> Environment Variables**, configure `SIGN_SPEAK_API_KEY` = `s8k_sk_...` (server-side only; never commit or expose in client code).
+4. Keep the live prototype accessible without login through **January 5, 2027**.
