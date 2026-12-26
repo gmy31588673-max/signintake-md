@@ -1,27 +1,222 @@
-// SignIntake MD — Main Frontend Controller (v1.4 Release)
+// SignIntake MD — Main Frontend Controller (v1.4.1 Release)
 //
-// v1.4 Upgrades:
-// 1. Official Sign-Speak /v1/realtime WebRTC Protocol State Machine (`createRealtimeProtocolController`):
-//    - Waits for `session.admitted` (after `session.created` / `session.waiting`) BEFORE sending `slr.start`.
-//    - Displays queue position (`queue_position`), 20s admission timeout, and DataChannel `error` events.
-//    - On stop / 28s loopback end / 60s quota cap, sends `slr.stop` and waits up to 5s for
-//      `slr.transcript.done` before closing the PeerConnection so final locked utterances are never lost.
-// 2. Zero-Camera Same-Origin WebRTC Loopback Self-Test:
-//    - Streams `/clips/cdc-emergency-redflags-28s.mp4` via `HTMLVideoElement.captureStream(30)` into the
-//      live Sign-Speak WebRTC session without opening any physical webcam.
-//    - Explicitly labeled `Loopback Self-Test · CDC Public Domain · Not a live camera` across video stage,
-//      nurse provenance badge, telemetry, and exported triage note.
+// v1.4.1 Upgrades:
+// 1. Multi-Source WebRTC Loopback Self-Test Selector (`LOOPBACK_SOURCES` + `resolveLoopbackSourceDescriptor`):
+//    - Supports Sample 1 (28s CDC Red Flags), Sample 2 (18s CDC Home Isolation), Sample 3 (15s CDC Handwashing
+//      Zero-Symptom Control), AND `local-file` (any local unseen `.mp4`/`.webm` streamed strictly from a
+//      browser-only `blob:` URL via `HTMLVideoElement.captureStream(30)` — zero server storage, zero webcam).
+//    - Explicit honest provenance labels:
+//      * Built-in CDC clips -> `Loopback Self-Test · CDC Public Domain · Not a live camera`
+//      * Local unseen file  -> `Loopback Self-Test · Local Unseen File · Not a live camera`
+// 2. Hard Quota Guardrails & Live Credit Estimator (`estimateRealtimeWebRtcCost`):
+//    - Blocks local files > 25 MB or > 60 seconds BEFORE minting any `s8k_cs_...` token so quota cannot burn.
+//    - Displays estimated WebRTC USD & credit spend dynamically per selected IRIS 5 model and clip duration.
+// 3. Preserves `createRealtimeProtocolController` (`session.admitted` -> `slr.start`, `slr.stop` ->
+//    `slr.transcript.done`, 4-stage handshake pills, timeouts, and Live Webcam Beta).
 
 import { PUBLIC_DOMAIN_ASL_SAMPLES, NURSE_QUICK_PROMPTS } from "./samples.js";
 import { extractStructuredTriage, buildVttFromSegments } from "./triage-extractor.js";
 
-export const LOOPBACK_DISCLAIMER_LABEL =
+export const LOOPBACK_DISCLAIMER_CDC =
   "Loopback Self-Test · CDC Public Domain · Not a live camera";
+export const LOOPBACK_DISCLAIMER_LOCAL =
+  "Loopback Self-Test · Local Unseen File · Not a live camera";
+export const LOOPBACK_DISCLAIMER_LABEL = LOOPBACK_DISCLAIMER_CDC;
 export const LOOPBACK_CLIP_PATH = "/clips/cdc-emergency-redflags-28s.mp4";
+
+export const MAX_LOOPBACK_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
+export const MAX_LOOPBACK_DURATION_SEC = 60; // Hard 60s fuse before token minting
+
+// Official Sign-Speak /v1 WebRTC per-minute rates (1 credit = $0.25)
+const REALTIME_MODEL_RATES_USD_PER_MIN = {
+  "iris.5.glance": 0.25,
+  "iris.5.view": 0.4,
+  "iris.5.gaze": 0.6
+};
+
+export const LOOPBACK_SOURCES = {
+  "sample-1": {
+    key: "sample-1",
+    sampleId: PUBLIC_DOMAIN_ASL_SAMPLES[0].id,
+    title: "Sample 1 · CDC Emergency Red Flags",
+    clipPath: PUBLIC_DOMAIN_ASL_SAMPLES[0].recommendedClipPath,
+    durationSec:
+      (PUBLIC_DOMAIN_ASL_SAMPLES[0].clipEndSec || 88) -
+      (PUBLIC_DOMAIN_ASL_SAMPLES[0].clipStartSec || 60),
+    isLocalFile: false,
+    disclaimerLabel: LOOPBACK_DISCLAIMER_CDC,
+    provenance: "live_loopback"
+  },
+  "sample-2": {
+    key: "sample-2",
+    sampleId: PUBLIC_DOMAIN_ASL_SAMPLES[1].id,
+    title: "Sample 2 · CDC Home Isolation",
+    clipPath: PUBLIC_DOMAIN_ASL_SAMPLES[1].recommendedClipPath,
+    durationSec:
+      (PUBLIC_DOMAIN_ASL_SAMPLES[1].clipEndSec || 26) -
+      (PUBLIC_DOMAIN_ASL_SAMPLES[1].clipStartSec || 8),
+    isLocalFile: false,
+    disclaimerLabel: LOOPBACK_DISCLAIMER_CDC,
+    provenance: "live_loopback"
+  },
+  "sample-3": {
+    key: "sample-3",
+    sampleId: PUBLIC_DOMAIN_ASL_SAMPLES[2].id,
+    title: "Sample 3 · CDC Handwashing Zero-Symptom",
+    clipPath: PUBLIC_DOMAIN_ASL_SAMPLES[2].recommendedClipPath,
+    durationSec:
+      (PUBLIC_DOMAIN_ASL_SAMPLES[2].clipEndSec || 21) -
+      (PUBLIC_DOMAIN_ASL_SAMPLES[2].clipStartSec || 6),
+    isLocalFile: false,
+    disclaimerLabel: LOOPBACK_DISCLAIMER_CDC,
+    provenance: "live_loopback"
+  },
+  "local-file": {
+    key: "local-file",
+    sampleId: null,
+    title: "Local Unseen File (Browser-Only Blob)",
+    clipPath: null,
+    durationSec: null,
+    isLocalFile: true,
+    disclaimerLabel: LOOPBACK_DISCLAIMER_LOCAL,
+    provenance: "live_loopback_local"
+  }
+};
+
+export function estimateRealtimeWebRtcCost(durationSec, requestedModel = "iris.5.gaze") {
+  const effectiveModel =
+    requestedModel === "iris.5.glimpse" || !REALTIME_MODEL_RATES_USD_PER_MIN[requestedModel]
+      ? "iris.5.glance"
+      : requestedModel;
+  const ratePerMinUsd = REALTIME_MODEL_RATES_USD_PER_MIN[effectiveModel];
+  const safeDuration = Math.max(0, Number(durationSec) || 0);
+  const estimatedUsd = (safeDuration / 60) * ratePerMinUsd;
+  const estimatedCredits = estimatedUsd / 0.25;
+
+  return {
+    effectiveModel,
+    ratePerMinUsd,
+    durationSec: safeDuration,
+    estimatedUsd,
+    estimatedCredits,
+    usdFormatted: estimatedUsd.toFixed(2),
+    creditsFormatted: estimatedCredits.toFixed(2)
+  };
+}
+
+export function resolveLoopbackSourceDescriptor({
+  sourceKey = "sample-1",
+  localFile = null,
+  detectedDurationSec = null
+} = {}) {
+  const preset = LOOPBACK_SOURCES[sourceKey];
+  if (!preset) {
+    return {
+      ok: false,
+      code: "unknown_source",
+      error: `Unknown loopback source "${sourceKey}".`
+    };
+  }
+
+  if (!preset.isLocalFile) {
+    if (
+      typeof detectedDurationSec === "number" &&
+      Number.isFinite(detectedDurationSec) &&
+      detectedDurationSec > MAX_LOOPBACK_DURATION_SEC
+    ) {
+      return {
+        ok: false,
+        code: "duration_exceeded",
+        error: `Clip duration (${detectedDurationSec.toFixed(
+          1
+        )}s) exceeds ${MAX_LOOPBACK_DURATION_SEC}s WebRTC quota guardrail.`
+      };
+    }
+    return {
+      ok: true,
+      ...preset,
+      durationSec:
+        typeof detectedDurationSec === "number" && detectedDurationSec > 0
+          ? detectedDurationSec
+          : preset.durationSec
+    };
+  }
+
+  // Local unseen file validation & quota fuses
+  if (!localFile) {
+    return {
+      ok: false,
+      code: "missing_local_file",
+      error: "Select a local .mp4 or .webm ASL clip (≤60s, ≤25 MB) before starting Loopback Self-Test."
+    };
+  }
+
+  const fileSize = Number(localFile.size) || 0;
+  if (fileSize <= 0) {
+    return {
+      ok: false,
+      code: "empty_local_file",
+      error: "Selected local video file is empty (0 bytes)."
+    };
+  }
+
+  if (fileSize > MAX_LOOPBACK_FILE_BYTES) {
+    return {
+      ok: false,
+      code: "file_too_large",
+      error: `Local file (${(fileSize / (1024 * 1024)).toFixed(
+        1
+      )} MB) exceeds 25 MB WebRTC guardrail. Please trim to a ≤60-second ASL clip to protect quota.`
+    };
+  }
+
+  const mime = String(localFile.type || "").toLowerCase();
+  const name = String(localFile.name || "").toLowerCase();
+  const validVideo =
+    mime.startsWith("video/") || /\.(mp4|webm|mov|m4v)$/i.test(name);
+  if (!validVideo) {
+    return {
+      ok: false,
+      code: "invalid_file_type",
+      error: "Unsupported file format. Please choose an .mp4, .webm, or .mov ASL video clip."
+    };
+  }
+
+  if (typeof detectedDurationSec === "number") {
+    if (!Number.isFinite(detectedDurationSec) || detectedDurationSec <= 0) {
+      return {
+        ok: false,
+        code: "invalid_duration",
+        error: "Could not read a valid duration from local video file."
+      };
+    }
+    if (detectedDurationSec > MAX_LOOPBACK_DURATION_SEC) {
+      return {
+        ok: false,
+        code: "duration_exceeded",
+        error: `Local clip is ${detectedDurationSec.toFixed(
+          1
+        )}s (exceeds ${MAX_LOOPBACK_DURATION_SEC}s guardrail). Trim to ≤60s so WebRTC credits are not drained.`
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    ...preset,
+    fileName: localFile.name || "local-unseen.mp4",
+    fileSizeBytes: fileSize,
+    durationSec:
+      typeof detectedDurationSec === "number" && detectedDurationSec > 0
+        ? detectedDurationSec
+        : null
+  };
+}
 
 // Pure, testable protocol state machine for Sign-Speak `sign-speak-events` WebRTC DataChannel
 export function createRealtimeProtocolController({
-  sourceMode = "camera", // "camera" | "loopback"
+  sourceMode = "camera", // "camera" | "loopback" | "loopback_local"
+  disclaimerLabel = "",
   sendJson,
   closeTransport,
   onStageChange = () => {},
@@ -42,7 +237,20 @@ export function createRealtimeProtocolController({
   let latestSegments = [];
   let closed = false;
 
-  const provenance = sourceMode === "loopback" ? "live_loopback" : "live";
+  const isLoopback = sourceMode === "loopback" || sourceMode === "loopback_local";
+  const resolvedDisclaimer =
+    disclaimerLabel ||
+    (sourceMode === "loopback_local"
+      ? LOOPBACK_DISCLAIMER_LOCAL
+      : isLoopback
+      ? LOOPBACK_DISCLAIMER_CDC
+      : "");
+  const provenance =
+    sourceMode === "loopback_local"
+      ? "live_loopback_local"
+      : isLoopback
+      ? "live_loopback"
+      : "live";
 
   function clearAllTimers() {
     if (admissionTimer !== null) {
@@ -84,6 +292,7 @@ export function createRealtimeProtocolController({
     getPhase: () => phase,
     getSourceMode: () => sourceMode,
     getProvenance: () => provenance,
+    getDisclaimerLabel: () => resolvedDisclaimer,
     getLatestTranscript: () => ({ text: latestText, segments: latestSegments }),
 
     onDataChannelOpen() {
@@ -151,10 +360,9 @@ export function createRealtimeProtocolController({
         onStageChange({
           phase,
           step: 3,
-          detail:
-            sourceMode === "loopback"
-              ? `Admitted · Streaming ${LOOPBACK_DISCLAIMER_LABEL}`
-              : "Admitted · Live Webcam Signing Active (60s cap)",
+          detail: isLoopback
+            ? `Admitted · Streaming ${resolvedDisclaimer}`
+            : "Admitted · Live Webcam Signing Active (60s cap)",
           variant: "working",
           sourceMode
         });
@@ -170,10 +378,9 @@ export function createRealtimeProtocolController({
         onStageChange({
           phase: "active_signing",
           step: 3,
-          detail:
-            sourceMode === "loopback"
-              ? `SLR Active · Decoding CDC Red-Flag Clip (${LOOPBACK_DISCLAIMER_LABEL})`
-              : "SLR Active · Decoding Live Webcam Signing...",
+          detail: isLoopback
+            ? `SLR Active · Decoding Stream (${resolvedDisclaimer})`
+            : "SLR Active · Decoding Live Webcam Signing...",
           variant: "working",
           sourceMode
         });
@@ -189,15 +396,15 @@ export function createRealtimeProtocolController({
           segments,
           isFinal: false,
           provenance,
+          disclaimerLabel: resolvedDisclaimer,
           confidence: msg.confidence ?? null
         });
         onStageChange({
           phase,
           step: 3,
-          detail:
-            sourceMode === "loopback"
-              ? `Receiving live deltas (${LOOPBACK_DISCLAIMER_LABEL})`
-              : "Receiving live WebRTC transcript deltas...",
+          detail: isLoopback
+            ? `Receiving live deltas (${resolvedDisclaimer})`
+            : "Receiving live WebRTC transcript deltas...",
           variant: "working",
           sourceMode
         });
@@ -214,15 +421,15 @@ export function createRealtimeProtocolController({
           segments: latestSegments,
           isFinal: true,
           provenance,
+          disclaimerLabel: resolvedDisclaimer,
           confidence: msg.confidence ?? null
         });
 
         const confNote =
           typeof msg.confidence === "number" ? ` (conf ${msg.confidence.toFixed(2)})` : "";
-        const doneLabel =
-          sourceMode === "loopback"
-            ? `Loopback Utterance Locked${confNote} · Not a live camera`
-            : `Live Utterance Locked${confNote}`;
+        const doneLabel = isLoopback
+          ? `Loopback Utterance Locked${confNote} · Not a live camera`
+          : `Live Utterance Locked${confNote}`;
         shutdown("completed", 4, doneLabel, "done");
         return;
       }
@@ -268,12 +475,13 @@ export function createRealtimeProtocolController({
                 segments: latestSegments,
                 isFinal: true,
                 provenance,
+                disclaimerLabel: resolvedDisclaimer,
                 confidence: null
               });
               shutdown(
                 "completed",
                 4,
-                sourceMode === "loopback"
+                isLoopback
                   ? "Loopback Finalized from Interim Delta · Not a live camera"
                   : "Session Finalized from Interim Delta",
                 "done"
@@ -287,12 +495,10 @@ export function createRealtimeProtocolController({
       }
 
       if (phase === "stopping_awaiting_final") {
-        // Second click while waiting forces immediate close
         shutdown("aborted", 4, "Session stopped immediately.", "idle");
         return;
       }
 
-      // Still connecting or waiting in room (slr.start was never sent)
       shutdown("aborted", 0, "Session canceled before worker admission.", "idle");
     },
 
@@ -309,6 +515,10 @@ const state = {
   selectedPainLevel: null,
   patientVerification: "pending",
   uploadedFile: null,
+  loopbackSourceKey: "sample-1",
+  loopbackLocalFile: null,
+  loopbackLocalBlobUrl: null,
+  loopbackLocalDurationSec: null,
   currentTranscript: "",
   currentSegments: [],
   currentProvenance: "none",
@@ -406,7 +616,10 @@ function setProvenanceBadge(mode) {
     badge.textContent = "VERIFIED LIVE (Server Cache · $0 Quota)";
     badge.className = "data-badge badge-live";
   } else if (mode === "live_loopback") {
-    badge.textContent = `VERIFIED WEBRTC · ${LOOPBACK_DISCLAIMER_LABEL}`;
+    badge.textContent = `VERIFIED WEBRTC · ${LOOPBACK_DISCLAIMER_CDC}`;
+    badge.className = "data-badge badge-loopback";
+  } else if (mode === "live_loopback_local") {
+    badge.textContent = `VERIFIED WEBRTC · ${LOOPBACK_DISCLAIMER_LOCAL}`;
     badge.className = "data-badge badge-loopback";
   } else if (mode === "demo") {
     badge.textContent = "DEMO DATA · Offline Fallback";
@@ -422,6 +635,87 @@ function showBanner(title, descHtml) {
   el("mode-banner-title").textContent = title;
   el("mode-banner-desc").innerHTML = descHtml;
   banner.classList.remove("hidden");
+}
+
+function refreshLoopbackSelectorUI() {
+  const sourceKey = el("loopback-source-select")?.value || "sample-1";
+  state.loopbackSourceKey = sourceKey;
+
+  const isLocal = sourceKey === "local-file";
+  const wrap = el("loopback-local-file-wrap");
+  const badgePill = el("loopback-badge-pill");
+  const costBox = el("loopback-cost-estimate");
+  const runBtn = el("start-loopback-btn");
+  const selectedModel = el("iris-model-select")?.value || "iris.5.gaze";
+
+  if (wrap) wrap.classList.toggle("hidden", !isLocal);
+  if (badgePill) {
+    badgePill.textContent = isLocal ? LOOPBACK_DISCLAIMER_LOCAL : LOOPBACK_DISCLAIMER_CDC;
+  }
+
+  const desc = resolveLoopbackSourceDescriptor({
+    sourceKey,
+    localFile: state.loopbackLocalFile,
+    detectedDurationSec: isLocal ? state.loopbackLocalDurationSec : null
+  });
+
+  if (!desc.ok) {
+    if (costBox) {
+      costBox.textContent = desc.error;
+      costBox.classList.toggle("cost-error", desc.code !== "missing_local_file");
+    }
+    if (runBtn) {
+      runBtn.disabled = Boolean(state.webrtcController) || desc.code !== "missing_local_file"
+        ? !desc.ok
+        : true;
+    }
+    return;
+  }
+
+  if (runBtn && !state.webrtcController) {
+    runBtn.disabled = false;
+  }
+
+  if (costBox) {
+    costBox.classList.remove("cost-error");
+    if (desc.durationSec) {
+      const est = estimateRealtimeWebRtcCost(desc.durationSec, selectedModel);
+      const srcNote = isLocal
+        ? `Local clip ${desc.fileName} (${desc.durationSec.toFixed(1)}s)`
+        : `${desc.title} (${desc.durationSec}s)`;
+      costBox.textContent = `${srcNote} · Est. WebRTC cost: ~$${est.usdFormatted} (${est.creditsFormatted} credits) on ${est.effectiveModel} · ≤60s guardrail active`;
+    } else {
+      costBox.textContent = `Local clip selected (${(desc.fileSizeBytes / (1024 * 1024)).toFixed(
+        1
+      )} MB) — verifying ≤60s duration guardrail...`;
+    }
+  }
+}
+
+function probeVideoDurationFromBlobUrl(blobUrl) {
+  return new Promise((resolve, reject) => {
+    const probe = document.createElement("video");
+    probe.preload = "metadata";
+    probe.muted = true;
+    const cleanup = () => {
+      probe.removeAttribute("src");
+      probe.load();
+    };
+    probe.onloadedmetadata = () => {
+      const dur = Number(probe.duration);
+      cleanup();
+      if (Number.isFinite(dur) && dur > 0) {
+        resolve(dur);
+      } else {
+        reject(new Error("Could not determine video duration from file metadata."));
+      }
+    };
+    probe.onerror = () => {
+      cleanup();
+      reject(new Error("Browser could not decode the selected video file."));
+    };
+    probe.src = blobUrl;
+  });
 }
 
 // 1. Probe /api/health on startup
@@ -567,6 +861,7 @@ function initStaticControls() {
   });
 
   loadSampleVideoPreview(PUBLIC_DOMAIN_ASL_SAMPLES[0]);
+  refreshLoopbackSelectorUI();
 }
 
 function getSelectedSample() {
@@ -700,7 +995,9 @@ function renderTriageOutput(text, segments, provenance, resetConfirmation = true
   if (provenance === "demo") {
     prefix = "[DEMO DATA] ";
   } else if (provenance === "live_loopback") {
-    prefix = `[${LOOPBACK_DISCLAIMER_LABEL}] `;
+    prefix = `[${LOOPBACK_DISCLAIMER_CDC}] `;
+  } else if (provenance === "live_loopback_local") {
+    prefix = `[${LOOPBACK_DISCLAIMER_LOCAL}] `;
   }
 
   el("persistent-caption-text").textContent = state.currentTranscript
@@ -731,6 +1028,8 @@ function renderTriageOutput(text, segments, provenance, resetConfirmation = true
         ? " (Demo Reference)"
         : provenance === "live_loopback"
         ? " (Loopback Self-Test · CDC Public Domain)"
+        : provenance === "live_loopback_local"
+        ? " (Loopback Self-Test · Local Unseen File)"
         : "";
     alertBox.textContent = `HIGH-PRIORITY TRIAGE RED FLAGS${modeNote}: ${extracted.redFlags.join(
       " · "
@@ -1121,7 +1420,7 @@ async function handleTranslateUploadedFile() {
   }
 }
 
-// 9. Live WebRTC Streaming (Real Camera Beta + Same-Origin Loopback Self-Test)
+// 9. Live WebRTC Streaming (Real Camera Beta + Multi-Source / Local Blob Loopback Self-Test)
 function teardownWebRtcTransport(restoreSamplePreview = false) {
   const video = el("patient-video");
   if (video && state.webrtcEndedHandler) {
@@ -1159,10 +1458,10 @@ function teardownWebRtcTransport(restoreSamplePreview = false) {
     loadSampleVideoPreview(getSelectedSample());
   }
 
+  state.webrtcController = null;
   if (el("stop-webcam-btn")) el("stop-webcam-btn").classList.add("hidden");
   if (el("start-webcam-btn")) el("start-webcam-btn").disabled = false;
-  if (el("start-loopback-btn")) el("start-loopback-btn").disabled = false;
-  state.webrtcController = null;
+  refreshLoopbackSelectorUI();
 }
 
 function forceCancelLiveSession(statusLabel = "Idle · Ready", restoreSample = true) {
@@ -1172,7 +1471,7 @@ function forceCancelLiveSession(statusLabel = "Idle · Ready", restoreSample = t
   teardownWebRtcTransport(restoreSample);
   updateWebRtcStageUI({
     step: 0,
-    detail: "WebRTC idle — choose Live Webcam (Beta) or Loopback Self-Test above."
+    detail: "WebRTC idle — choose Live Webcam (Beta) or a Loopback Self-Test source above."
   });
   setRecognitionStatus(statusLabel, "idle");
 }
@@ -1187,13 +1486,7 @@ function requestGracefulStopLiveSession() {
   }
 }
 
-async function prepareLoopbackMediaStream(video) {
-  const hasClip = await checkLocalAssetExists(LOOPBACK_CLIP_PATH, "video/");
-  if (!hasClip) {
-    throw new Error(
-      `Missing ${LOOPBACK_CLIP_PATH}. Place the trimmed public-domain CDC Red-Flag MP4 in /public/clips/ first.`
-    );
-  }
+async function prepareLoopbackMediaStream(video, sourceDescriptor) {
   if (
     typeof video.captureStream !== "function" &&
     typeof video.mozCaptureStream !== "function"
@@ -1203,14 +1496,33 @@ async function prepareLoopbackMediaStream(video) {
     );
   }
 
+  let playbackUrl;
+  if (sourceDescriptor.isLocalFile) {
+    if (!state.loopbackLocalBlobUrl && state.loopbackLocalFile) {
+      state.loopbackLocalBlobUrl = URL.createObjectURL(state.loopbackLocalFile);
+    }
+    if (!state.loopbackLocalBlobUrl) {
+      throw new Error("No local video file selected for Loopback Self-Test.");
+    }
+    playbackUrl = state.loopbackLocalBlobUrl;
+  } else {
+    const hasClip = await checkLocalAssetExists(sourceDescriptor.clipPath, "video/");
+    if (!hasClip) {
+      throw new Error(
+        `Missing ${sourceDescriptor.clipPath}. Place the trimmed public-domain CDC MP4 in /public/clips/ first.`
+      );
+    }
+    playbackUrl = new URL(sourceDescriptor.clipPath, window.location.origin).href;
+  }
+
   video.srcObject = null;
   video.controls = true;
   video.muted = true;
   video.loop = false;
-  video.src = new URL(LOOPBACK_CLIP_PATH, window.location.origin).href;
+  video.src = playbackUrl;
 
   await new Promise((resolve, reject) => {
-    if (video.readyState >= 2) {
+    if (video.readyState >= 2 && Number.isFinite(video.duration) && video.duration > 0) {
       resolve();
       return;
     }
@@ -1220,7 +1532,7 @@ async function prepareLoopbackMediaStream(video) {
     };
     const onErr = () => {
       cleanup();
-      reject(new Error(`Failed loading ${LOOPBACK_CLIP_PATH} for captureStream loopback.`));
+      reject(new Error("Failed loading selected video clip for captureStream(30) loopback."));
     };
     const cleanup = () => {
       video.removeEventListener("canplay", onReady);
@@ -1230,6 +1542,22 @@ async function prepareLoopbackMediaStream(video) {
     video.addEventListener("error", onErr, { once: true });
   });
 
+  // Second-layer hard duration fuse right before minting any s8k_cs_ token
+  const actualDuration = Number(video.duration);
+  const recheck = resolveLoopbackSourceDescriptor({
+    sourceKey: sourceDescriptor.key,
+    localFile: state.loopbackLocalFile,
+    detectedDurationSec: actualDuration
+  });
+  if (!recheck.ok) {
+    video.pause();
+    throw new Error(recheck.error);
+  }
+  if (sourceDescriptor.isLocalFile) {
+    state.loopbackLocalDurationSec = actualDuration;
+    refreshLoopbackSelectorUI();
+  }
+
   await video.play();
   const stream =
     typeof video.captureStream === "function"
@@ -1237,13 +1565,33 @@ async function prepareLoopbackMediaStream(video) {
       : video.mozCaptureStream(30);
 
   if (!stream || stream.getVideoTracks().length === 0) {
-    throw new Error("captureStream(30) produced 0 video tracks; verify MP4 codec in Chrome/Edge.");
+    throw new Error("captureStream(30) produced 0 video tracks; verify MP4/WebM codec in Chrome/Edge.");
   }
-  return stream;
+  return { stream, durationSec: actualDuration };
 }
 
-async function startRealtimeWebRtcSession(sourceMode = "camera") {
+async function startRealtimeWebRtcSession(mode = "camera") {
   forceCancelLiveSession("Preparing WebRTC...", false);
+
+  const isLoopback = mode === "loopback";
+  let loopbackDesc = null;
+
+  if (isLoopback) {
+    const sourceKey = el("loopback-source-select")?.value || "sample-1";
+    loopbackDesc = resolveLoopbackSourceDescriptor({
+      sourceKey,
+      localFile: state.loopbackLocalFile,
+      detectedDurationSec:
+        sourceKey === "local-file" ? state.loopbackLocalDurationSec : null
+    });
+    if (!loopbackDesc.ok) {
+      const alertBox = el("clinical-alert-box");
+      alertBox.textContent = `Loopback Guardrail: ${loopbackDesc.error}`;
+      alertBox.classList.remove("hidden");
+      refreshLoopbackSelectorUI();
+      return;
+    }
+  }
 
   if (!state.serverConfigured) {
     const alertBox = el("clinical-alert-box");
@@ -1253,29 +1601,49 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
     return;
   }
 
-  const isLoopback = sourceMode === "loopback";
+  const controllerMode = !isLoopback
+    ? "camera"
+    : loopbackDesc.isLocalFile
+    ? "loopback_local"
+    : "loopback";
+  const disclaimerText = isLoopback ? loopbackDesc.disclaimerLabel : "";
+
   el("start-webcam-btn").disabled = true;
   el("start-loopback-btn").disabled = true;
   el("stop-webcam-btn").classList.remove("hidden");
   el("clinical-alert-box").classList.add("hidden");
 
   const video = el("patient-video");
-  el("loopback-notice-banner").classList.toggle("hidden", !isLoopback);
+  const noticeBanner = el("loopback-notice-banner");
+  if (isLoopback) {
+    noticeBanner.textContent = disclaimerText;
+    noticeBanner.classList.remove("hidden");
+  } else {
+    noticeBanner.classList.add("hidden");
+  }
+
   el("video-stage-label").textContent = isLoopback
-    ? LOOPBACK_DISCLAIMER_LABEL
+    ? disclaimerText
     : "Live Webcam Feed (Beta · Real Camera)";
 
   if (isLoopback) {
-    el("sample-attribution-line").innerHTML =
-      `<strong>WebRTC Source:</strong> ${escapeHtml(LOOPBACK_DISCLAIMER_LABEL)} · Streaming same-origin <code>${escapeHtml(
-        LOOPBACK_CLIP_PATH
-      )}</code> (U.S. CDC 17 U.S.C. § 105).`;
+    if (loopbackDesc.isLocalFile) {
+      el("sample-attribution-line").innerHTML =
+        `<strong>WebRTC Source:</strong> ${escapeHtml(disclaimerText)} · Browser-only <code>blob:</code> stream of <code>${escapeHtml(
+          loopbackDesc.fileName
+        )}</code> (never uploaded to server storage).`;
+    } else {
+      el("sample-attribution-line").innerHTML =
+        `<strong>WebRTC Source:</strong> ${escapeHtml(disclaimerText)} · Streaming same-origin <code>${escapeHtml(
+          loopbackDesc.clipPath
+        )}</code> (U.S. CDC 17 U.S.C. § 105).`;
+    }
   }
 
   updateWebRtcStageUI({
     step: 1,
     detail: isLoopback
-      ? `Preparing same-origin captureStream(30) (${LOOPBACK_DISCLAIMER_LABEL})...`
+      ? `Preparing same-origin captureStream(30) (${disclaimerText})...`
       : "Requesting webcam (640×480 @ 30 fps) & minting 60s s8k_cs_ token...",
     variant: "working"
   });
@@ -1286,8 +1654,11 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
 
   try {
     let mediaStream;
+    let streamDurationSec = 60;
     if (isLoopback) {
-      mediaStream = await prepareLoopbackMediaStream(video);
+      const prep = await prepareLoopbackMediaStream(video, loopbackDesc);
+      mediaStream = prep.stream;
+      streamDurationSec = prep.durationSec || loopbackDesc.durationSec || 28;
     } else {
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
@@ -1300,7 +1671,8 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
     state.webrtcStream = mediaStream;
 
     const requestedModel = el("iris-model-select").value;
-    const rtModel = requestedModel === "iris.5.glimpse" ? "iris.5.glance" : requestedModel;
+    const est = estimateRealtimeWebRtcCost(streamDurationSec, requestedModel);
+    const rtModel = est.effectiveModel;
     setRecognitionStatus("Minting 60s s8k_cs_ token...", "working");
 
     const tokenRes = await fetch("/api/realtime-token", {
@@ -1319,7 +1691,7 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
       latencyMs: tokenData.latencyMs,
       jobId: `${ephemeralSecret.slice(0, 11)}... (60s ephemeral)`,
       modeFlag: isLoopback
-        ? `${LOOPBACK_DISCLAIMER_LABEL} (${rtModel})`
+        ? `${disclaimerText} (${rtModel} · est ~$${est.usdFormatted})`
         : `WebRTC Live Camera Beta (${rtModel})`
     });
 
@@ -1336,7 +1708,8 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
     state.webrtcDc = dc;
 
     const controller = createRealtimeProtocolController({
-      sourceMode,
+      sourceMode: controllerMode,
+      disclaimerLabel: disclaimerText,
       sendJson: (obj) => {
         if (dc.readyState === "open") {
           dc.send(JSON.stringify(obj));
@@ -1351,7 +1724,7 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
       },
       onAdmitted: () => {
         if (isLoopback) {
-          // Restart the 28s CDC Red-Flag clip from 0.0s right as worker admission completes
+          // Restart selected clip from 0.0s right as worker admission completes
           try {
             video.currentTime = 0;
             video.play().catch(() => {});
@@ -1359,15 +1732,17 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
           state.webrtcEndedHandler = () => {
             if (state.webrtcController) {
               state.webrtcController.requestStop(
-                "28s CDC Loopback Clip Finished — awaiting final slr.transcript.done..."
+                `Loopback clip finished (${Math.round(
+                  streamDurationSec
+                )}s) — awaiting final slr.transcript.done...`
               );
             }
           };
           video.addEventListener("ended", state.webrtcEndedHandler, { once: true });
         }
       },
-      onTranscriptUpdate: ({ text, segments, isFinal, provenance }) => {
-        const tag = isLoopback ? `[${LOOPBACK_DISCLAIMER_LABEL}] ` : "";
+      onTranscriptUpdate: ({ text, segments, isFinal, provenance, disclaimerLabel }) => {
+        const tag = isLoopback ? `[${disclaimerLabel}] ` : "";
         el("persistent-caption-text").textContent = text
           ? `${tag}${text}`
           : "Signing activity detected — decoding...";
@@ -1431,7 +1806,7 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
       endpoint: "POST /v1/realtime/calls (WebRTC Connected · Awaiting Admission)",
       latencyMs: Date.now() - sdpStarted,
       modeFlag: isLoopback
-        ? LOOPBACK_DISCLAIMER_LABEL
+        ? `${disclaimerText} (~$${est.usdFormatted})`
         : `WebRTC Live Camera Beta (${rtModel})`
     });
   } catch (err) {
@@ -1441,7 +1816,7 @@ async function startRealtimeWebRtcSession(sourceMode = "camera") {
       detail: `WebRTC failed: ${err.message}`,
       variant: "error"
     });
-    setRecognitionStatus("WebRTC Connection Failed", "error");
+    setRecognitionStatus("WebRTC Blocked / Failed", "error");
     const alertBox = el("clinical-alert-box");
     alertBox.textContent = `WebRTC error: ${err.message}`;
     alertBox.classList.remove("hidden");
@@ -1640,10 +2015,12 @@ function handleDownloadVtt() {
 
 async function handleCopySummary() {
   const extracted = extractStructuredTriage(state.currentTranscript, state.selectedPainLevel);
-  const provenanceLine =
-    state.currentProvenance === "live_loopback"
-      ? `LIVE_WEBRTC (${LOOPBACK_DISCLAIMER_LABEL})`
-      : state.currentProvenance.toUpperCase();
+  let provenanceLine = state.currentProvenance.toUpperCase();
+  if (state.currentProvenance === "live_loopback") {
+    provenanceLine = `LIVE_WEBRTC (${LOOPBACK_DISCLAIMER_CDC})`;
+  } else if (state.currentProvenance === "live_loopback_local") {
+    provenanceLine = `LIVE_WEBRTC (${LOOPBACK_DISCLAIMER_LOCAL})`;
+  }
   const summaryLines = [
     `SIGNINTAKE MD — FIRST-10-MINUTE ASL TRIAGE INTAKE`,
     `Data Provenance: ${provenanceLine}`,
@@ -1684,6 +2061,9 @@ function setupTabs() {
       b.tabIndex = active ? 0 : -1;
       el(t.pane).classList.toggle("hidden", !active);
     });
+    if (targetBtnId === "tab-live") {
+      refreshLoopbackSelectorUI();
+    }
   };
 
   tabs.forEach(({ btn }) => {
@@ -1710,6 +2090,102 @@ function bindEvents() {
     const drawer = el("diagnostics-drawer");
     const hidden = drawer.classList.toggle("hidden");
     el("toggle-diagnostics-btn").setAttribute("aria-expanded", hidden ? "false" : "true");
+  });
+
+  el("iris-model-select").addEventListener("change", () => {
+    refreshLoopbackSelectorUI();
+  });
+
+  el("loopback-source-select").addEventListener("change", () => {
+    el("clinical-alert-box").classList.add("hidden");
+    const key = el("loopback-source-select").value;
+    if (key !== "local-file") {
+      const preset = LOOPBACK_SOURCES[key];
+      const matchedSample = PUBLIC_DOMAIN_ASL_SAMPLES.find((s) => s.id === preset?.sampleId);
+      if (matchedSample) {
+        loadSampleVideoPreview(matchedSample);
+      }
+    } else if (state.loopbackLocalBlobUrl && state.loopbackLocalFile) {
+      const video = el("patient-video");
+      video.srcObject = null;
+      video.src = state.loopbackLocalBlobUrl;
+      el("video-stage-label").textContent = LOOPBACK_DISCLAIMER_LOCAL;
+      const notice = el("loopback-notice-banner");
+      notice.textContent = LOOPBACK_DISCLAIMER_LOCAL;
+      notice.classList.remove("hidden");
+    }
+    refreshLoopbackSelectorUI();
+  });
+
+  el("loopback-file-input").addEventListener("change", async (e) => {
+    const file = e.target.files?.[0] || null;
+    if (state.loopbackLocalBlobUrl) {
+      URL.revokeObjectURL(state.loopbackLocalBlobUrl);
+      state.loopbackLocalBlobUrl = null;
+    }
+    state.loopbackLocalFile = file;
+    state.loopbackLocalDurationSec = null;
+    el("clinical-alert-box").classList.add("hidden");
+
+    if (!file) {
+      refreshLoopbackSelectorUI();
+      return;
+    }
+
+    // Immediate 25 MB & MIME check before probing metadata
+    const prelim = resolveLoopbackSourceDescriptor({
+      sourceKey: "local-file",
+      localFile: file,
+      detectedDurationSec: null
+    });
+    if (!prelim.ok) {
+      const alertBox = el("clinical-alert-box");
+      alertBox.textContent = `Loopback Guardrail: ${prelim.error}`;
+      alertBox.classList.remove("hidden");
+      refreshLoopbackSelectorUI();
+      return;
+    }
+
+    const blobUrl = URL.createObjectURL(file);
+    state.loopbackLocalBlobUrl = blobUrl;
+    refreshLoopbackSelectorUI();
+
+    try {
+      const dur = await probeVideoDurationFromBlobUrl(blobUrl);
+      state.loopbackLocalDurationSec = dur;
+      const fullCheck = resolveLoopbackSourceDescriptor({
+        sourceKey: "local-file",
+        localFile: file,
+        detectedDurationSec: dur
+      });
+
+      if (!fullCheck.ok) {
+        const alertBox = el("clinical-alert-box");
+        alertBox.textContent = `Loopback Guardrail: ${fullCheck.error}`;
+        alertBox.classList.remove("hidden");
+      } else {
+        const video = el("patient-video");
+        video.srcObject = null;
+        video.controls = true;
+        video.src = blobUrl;
+        el("video-stage-label").textContent = LOOPBACK_DISCLAIMER_LOCAL;
+        const notice = el("loopback-notice-banner");
+        notice.textContent = LOOPBACK_DISCLAIMER_LOCAL;
+        notice.classList.remove("hidden");
+        el("sample-attribution-line").innerHTML =
+          `<strong>WebRTC Local Source:</strong> ${escapeHtml(
+            LOOPBACK_DISCLAIMER_LOCAL
+          )} · <code>${escapeHtml(file.name)}</code> (${dur.toFixed(1)}s, ${(
+            file.size /
+            (1024 * 1024)
+          ).toFixed(2)} MB · browser-only blob, never uploaded).`;
+      }
+    } catch (err) {
+      const alertBox = el("clinical-alert-box");
+      alertBox.textContent = `Local video metadata error: ${err.message}`;
+      alertBox.classList.remove("hidden");
+    }
+    refreshLoopbackSelectorUI();
   });
 
   el("run-sample-btn").addEventListener("click", handleTranslateSelectedSample);

@@ -193,7 +193,7 @@
         </div>
       </div>
 
-      <!-- Tab Pane 3: Live WebRTC Camera (Beta) + Zero-Camera Loopback Self-Test -->
+      <!-- Tab Pane 3: Live WebRTC Camera (Beta) + Multi-Source Zero-Camera Loopback Self-Test -->
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
@@ -207,7 +207,7 @@
                 <span class="data-badge badge-neutral">Beta · Live Camera</span>
               </div>
               <p class="helper-note">
-                For native ASL signers with a webcam (<code>640×480 @ 30 fps</code>, auto-stops at 60s).
+                For native ASL signers with a physical webcam (<code>640×480 @ 30 fps</code>, auto-stops at 60s to protect quota).
               </p>
               <button type="button" id="start-webcam-btn" class="btn btn-primary">
                 Start Live Webcam (Beta)
@@ -217,13 +217,43 @@
             <div class="live-mode-card live-mode-loopback">
               <div class="live-mode-header">
                 <strong>Zero-Camera WebRTC Self-Test</strong>
-                <span class="data-badge badge-loopback">Loopback Self-Test · Not a live camera</span>
+                <span id="loopback-badge-pill" class="data-badge badge-loopback">
+                  Loopback Self-Test · CDC Public Domain · Not a live camera
+                </span>
               </div>
-              <p class="helper-note">
-                Streams same-origin <code>/clips/cdc-emergency-redflags-28s.mp4</code> via <code>captureStream(30)</code> into the real Sign-Speak WebRTC session without opening any camera.
-              </p>
+
+              <div class="loopback-picker-group">
+                <label for="loopback-source-select" class="loopback-picker-label">
+                  Loopback Stream Source (<code>captureStream(30)</code>):
+                </label>
+                <select id="loopback-source-select" aria-label="Select WebRTC loopback clip or local unseen video">
+                  <option value="sample-1" selected>Sample 1 · CDC Emergency Red Flags (28s)</option>
+                  <option value="sample-2">Sample 2 · CDC Home Isolation (18s)</option>
+                  <option value="sample-3">Sample 3 · CDC Handwashing Zero-Symptom (15s)</option>
+                  <option value="local-file">Local Unseen File · Any Local MP4/WebM (≤60s)</option>
+                </select>
+              </div>
+
+              <div id="loopback-local-file-wrap" class="loopback-local-file-wrap hidden">
+                <label for="loopback-file-input" class="loopback-file-label">
+                  Pick local ASL clip (<code>.mp4</code> / <code>.webm</code>, max 60s &amp; ≤25 MB):
+                </label>
+                <input
+                  type="file"
+                  id="loopback-file-input"
+                  accept="video/mp4,video/webm,video/quicktime"
+                />
+                <small class="loopback-privacy-hint">
+                  Browser-only <code>blob:</code> stream — never uploaded to or stored on any server.
+                </small>
+              </div>
+
+              <div id="loopback-cost-estimate" class="loopback-cost-note" aria-live="polite">
+                Est. WebRTC cost (28s): ~$0.28 (1.12 credits) on iris.5.gaze · ≤60s guardrail active
+              </div>
+
               <button type="button" id="start-loopback-btn" class="btn btn-outline">
-                Run Loopback Self-Test (CDC Public Domain)
+                Run Loopback Self-Test (WebRTC Stream)
               </button>
             </div>
           </div>
@@ -237,7 +267,7 @@
               <span id="rtc-step-final" class="rtc-pill">4. Final Lock</span>
             </div>
             <div class="webrtc-status-row">
-              <span id="webrtc-detail-text" class="webrtc-detail-text">WebRTC idle — choose Live Webcam (Beta) or Loopback Self-Test above.</span>
+              <span id="webrtc-detail-text" class="webrtc-detail-text">WebRTC idle — choose Live Webcam (Beta) or a Loopback Self-Test source above.</span>
               <button type="button" id="stop-webcam-btn" class="btn btn-danger hidden">
                 Stop &amp; Finalize Session
               </button>
