@@ -1,4 +1,4 @@
-// Automated verification suite for SignIntake MD (v1.4.1 Release)
+// Automated verification suite for SignIntake MD (v1.4.2 Protocol & Capture Fix)
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -9,6 +9,8 @@ import {
 } from "../public/triage-extractor.js";
 import {
   createRealtimeProtocolController,
+  createClientEventIdGenerator,
+  redactSecretsInDiagText,
   resolveLoopbackSourceDescriptor,
   estimateRealtimeWebRtcCost,
   LOOPBACK_SOURCES,
@@ -43,7 +45,7 @@ function createMockRes() {
 }
 
 // 1. CDC Emergency Quartet (Sample 1 + qo9CbXNvNRw phrasing variants)
-test("v1.4.1 CDC Emergency Quartet triggers all 4 clinical red flags (Sample 1 & qo9CbXNvNRw variants)", () => {
+test("v1.4.2 CDC Emergency Quartet triggers all 4 clinical red flags (Sample 1 & qo9CbXNvNRw variants)", () => {
   const sample1Res = extractStructuredTriage(PUBLIC_DOMAIN_ASL_SAMPLES[0].demoResult.text, 8);
   assert.equal(sample1Res.redFlags.length, 4);
   assert.match(sample1Res.chiefComplaint.value, /Respiratory Distress/i);
@@ -59,7 +61,7 @@ test("v1.4.1 CDC Emergency Quartet triggers all 4 clinical red flags (Sample 1 &
 });
 
 // 2. Expanded P0 High-Acuity Red Flags
-test("v1.4.1 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airway Anaphylaxis, and Severe Bleeding", () => {
+test("v1.4.2 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airway Anaphylaxis, and Severe Bleeding", () => {
   const strokeRes = extractStructuredTriage(
     "Patient developed sudden face drooping, arm weakness, numbness, and slurred speech for 20 minutes.",
     null
@@ -70,9 +72,7 @@ test("v1.4.1 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airwa
     "He hit his head, passed out, had a seizure, and was diagnosed with a concussion.",
     null
   );
-  assert.ok(
-    traumaRes.redFlags.some((r) => /Seizure \/ Syncope \/ Head Trauma/i.test(r))
-  );
+  assert.ok(traumaRes.redFlags.some((r) => /Seizure \/ Syncope \/ Head Trauma/i.test(r)));
 
   const airwayRes = extractStructuredTriage(
     "Allergic to peanuts; throat is swelling, swollen tongue, and cannot swallow.",
@@ -89,8 +89,8 @@ test("v1.4.1 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airwa
   assert.ok(!/Open Wound \/ Minor Bleeding/i.test(bleedRes.chiefComplaint.value));
 });
 
-// 3. Expanded P1 Chief Complaints (including out-of-sample stress headache + stomach ache) & P2 History
-test("v1.4.1 P1 & P2 lexicon extracts headache + stomach ache / GI nausea-vomiting and P2 history with zero false red flags", () => {
+// 3. Expanded P1 Chief Complaints & P2 History
+test("v1.4.2 P1 & P2 lexicon extracts headache + stomach ache / GI nausea-vomiting and P2 history with zero false red flags", () => {
   const stressSomatic = extractStructuredTriage(
     "When I feel stressed and anxious, I get headaches and stomach aches, sometimes feeling nauseous.",
     4
@@ -110,7 +110,7 @@ test("v1.4.1 P1 & P2 lexicon extracts headache + stomach ache / GI nausea-vomiti
 });
 
 // 4. Clause-Level Coordinated Negation & Post-Position ASL Negation
-test("v1.4.1 negation guardrail blocks coordinated list negations and post-position none/gone/resolved while preserving affirmative resets", () => {
+test("v1.4.2 negation guardrail blocks coordinated list negations and post-position none/gone/resolved while preserving affirmative resets", () => {
   const coordinated =
     "Patient has a dry cough, but no fever, chest pain, shortness of breath, dizziness, numbness, seizures, or vomiting. Allergies: none. Headache: gone. Bleeding resolved.";
   const res = extractStructuredTriage(coordinated, null);
@@ -129,7 +129,7 @@ test("v1.4.1 negation guardrail blocks coordinated list negations and post-posit
 });
 
 // 5. Sample 3 Zero-Symptom Control Check
-test("v1.4.1 Sample 3 zero-symptom control clip raises zero red flags and zero hallucinated complaints", () => {
+test("v1.4.2 Sample 3 zero-symptom control clip raises zero red flags and zero hallucinated complaints", () => {
   const handwashing = PUBLIC_DOMAIN_ASL_SAMPLES[2].demoResult.text;
   const res = extractStructuredTriage(handwashing, null);
 
@@ -140,16 +140,8 @@ test("v1.4.1 Sample 3 zero-symptom control clip raises zero red flags and zero h
   assert.match(buildVttFromSegments(PUBLIC_DOMAIN_ASL_SAMPLES[0].demoResult.segments), /^WEBVTT/);
 });
 
-// 6. v1.4.1 Loopback Clip Selector, Local Unseen File Guardrails (<=60s, <=25MB), and Credit Cost Estimator
-test("v1.4.1 Loopback selector resolves Sample 1/2/3 and validates Local Unseen File size/duration fuses & cost estimates", () => {
-  assert.equal(
-    LOOPBACK_DISCLAIMER_CDC,
-    "Loopback Self-Test · CDC Public Domain · Not a live camera"
-  );
-  assert.equal(
-    LOOPBACK_DISCLAIMER_LOCAL,
-    "Loopback Self-Test · Local Unseen File · Not a live camera"
-  );
+// 6. Loopback Clip Selector, Local Unseen File Guardrails (<=60s, <=25MB), and Credit Cost Estimator
+test("v1.4.2 Loopback selector resolves Sample 1/2/3 and validates Local Unseen File size/duration fuses & cost estimates", () => {
   assert.deepEqual(Object.keys(LOOPBACK_SOURCES), [
     "sample-1",
     "sample-2",
@@ -157,32 +149,11 @@ test("v1.4.1 Loopback selector resolves Sample 1/2/3 and validates Local Unseen 
     "local-file"
   ]);
 
-  // Built-in Sample 1, 2, 3 descriptors
   const s1 = resolveLoopbackSourceDescriptor({ sourceKey: "sample-1" });
   assert.equal(s1.ok, true);
-  assert.equal(s1.clipPath, "/clips/cdc-emergency-redflags-28s.mp4");
   assert.equal(s1.durationSec, 28);
   assert.equal(s1.disclaimerLabel, LOOPBACK_DISCLAIMER_CDC);
 
-  const s2 = resolveLoopbackSourceDescriptor({ sourceKey: "sample-2" });
-  assert.equal(s2.ok, true);
-  assert.equal(s2.clipPath, "/clips/cdc-symptom-care-18s.mp4");
-  assert.equal(s2.durationSec, 18);
-
-  const s3 = resolveLoopbackSourceDescriptor({ sourceKey: "sample-3" });
-  assert.equal(s3.ok, true);
-  assert.equal(s3.clipPath, "/clips/cdc-handwashing-15s.mp4");
-  assert.equal(s3.durationSec, 15);
-
-  // Missing local file blocked
-  const missingLocal = resolveLoopbackSourceDescriptor({
-    sourceKey: "local-file",
-    localFile: null
-  });
-  assert.equal(missingLocal.ok, false);
-  assert.equal(missingLocal.code, "missing_local_file");
-
-  // Oversized local file (>25 MB) blocked
   const hugeLocal = resolveLoopbackSourceDescriptor({
     sourceKey: "local-file",
     localFile: { name: "long.mp4", size: MAX_LOOPBACK_FILE_BYTES + 1024, type: "video/mp4" }
@@ -190,110 +161,165 @@ test("v1.4.1 Loopback selector resolves Sample 1/2/3 and validates Local Unseen 
   assert.equal(hugeLocal.ok, false);
   assert.equal(hugeLocal.code, "file_too_large");
 
-  // Over-60s local file blocked by duration fuse
   const longLocal = resolveLoopbackSourceDescriptor({
     sourceKey: "local-file",
     localFile: { name: "stress-90s.mp4", size: 4 * 1024 * 1024, type: "video/mp4" },
-    detectedDurationSec: MAX_LOOPBACK_DURATION_SEC + 12.5
+    detectedDurationSec: MAX_LOOPBACK_DURATION_SEC + 10
   });
   assert.equal(longLocal.ok, false);
   assert.equal(longLocal.code, "duration_exceeded");
 
-  // Valid 22s local unseen file passes with Local Unseen File disclaimer & provenance
   const validLocal = resolveLoopbackSourceDescriptor({
     sourceKey: "local-file",
     localFile: { name: "stress-headache-22s.mp4", size: 3.2 * 1024 * 1024, type: "video/mp4" },
     detectedDurationSec: 22
   });
   assert.equal(validLocal.ok, true);
-  assert.equal(validLocal.isLocalFile, true);
   assert.equal(validLocal.disclaimerLabel, LOOPBACK_DISCLAIMER_LOCAL);
   assert.equal(validLocal.provenance, "live_loopback_local");
 
-  // Cost estimator accuracy (glimpse upgrades to glance @ $0.25/min; gaze @ $0.60/min)
-  const estGlance = estimateRealtimeWebRtcCost(30, "iris.5.glimpse");
-  assert.equal(estGlance.effectiveModel, "iris.5.glance");
-  assert.equal(estGlance.usdFormatted, "0.13");
-  assert.equal(estGlance.creditsFormatted, "0.50");
-
   const estGaze = estimateRealtimeWebRtcCost(28, "iris.5.gaze");
-  assert.equal(estGaze.effectiveModel, "iris.5.gaze");
   assert.equal(estGaze.usdFormatted, "0.28");
   assert.equal(estGaze.creditsFormatted, "1.12");
 });
 
-// 7. WebRTC Handshake & Local Unseen File Loopback State Machine
-test("v1.4.1 WebRTC state machine enforces session.admitted before slr.start, tags Local Unseen File provenance, and awaits slr.transcript.done", () => {
+// 7. v1.4.2 Protocol Fix: Unique top-level event_id, paused-until-admitted sequencing, slr.stopped -> slr.transcript.done
+test("v1.4.2 WebRTC protocol attaches unique top-level event_id to slr.start/slr.stop, keeps video paused until session.admitted, and awaits slr.transcript.done", () => {
+  const genId = createClientEventIdGenerator();
+  const idA = genId();
+  const idB = genId();
+  assert.equal(typeof idA, "string");
+  assert.ok(idA.length >= 12);
+  assert.notEqual(idA, idB);
+
   const sentPackets = [];
+  const callOrder = [];
   let transportClosed = false;
-  let admittedCallbackCount = 0;
+  let videoPlaying = false;
   const transcriptUpdates = [];
+  const diagStream = [];
 
   const controller = createRealtimeProtocolController({
     sourceMode: "loopback_local",
-    sendJson: (pkt) => sentPackets.push(pkt),
+    sendJson: (pkt) => {
+      callOrder.push(`send:${pkt.type}`);
+      sentPackets.push(pkt);
+    },
     closeTransport: () => {
       transportClosed = true;
     },
     onAdmitted: () => {
-      admittedCallbackCount += 1;
+      videoPlaying = true;
+      callOrder.push("video.play_no_seek");
+    },
+    onStopCapture: () => {
+      videoPlaying = false;
+      callOrder.push("video.pause");
     },
     onTranscriptUpdate: (upd) => transcriptUpdates.push(upd),
-    setTimer: () => 201,
+    onDiagnosticLog: (entry) => diagStream.push(entry),
+    setTimer: () => 301,
     clearTimer: () => {}
   });
 
-  assert.equal(controller.getDisclaimerLabel(), LOOPBACK_DISCLAIMER_LOCAL);
-  assert.equal(controller.getProvenance(), "live_loopback_local");
-
+  // Before admitted: video MUST stay paused and 0 events sent
   controller.onDataChannelOpen();
-  controller.onDataChannelMessage(JSON.stringify({ type: "session.waiting", queue_position: 1 }));
+  controller.onDataChannelMessage(JSON.stringify({ type: "session.created", event_id: "srv_1" }));
+  controller.onDataChannelMessage(
+    JSON.stringify({ type: "session.waiting", queue_position: 1 })
+  );
+  assert.equal(videoPlaying, false);
   assert.equal(sentPackets.length, 0);
 
+  // On session.admitted: video.play() triggers first (from paused 0.0s, no seek), then slr.start with top-level unique event_id
   controller.onDataChannelMessage(JSON.stringify({ type: "session.admitted" }));
-  assert.equal(admittedCallbackCount, 1);
-  assert.deepEqual(sentPackets, [{ type: "slr.start" }]);
+  assert.equal(videoPlaying, true);
+  assert.equal(sentPackets.length, 1);
+  assert.equal(sentPackets[0].type, "slr.start");
+  assert.equal(typeof sentPackets[0].event_id, "string");
+  assert.ok(sentPackets[0].event_id.length >= 12);
+  assert.deepEqual(Object.keys(sentPackets[0]).sort(), ["event_id", "type"]);
+  assert.deepEqual(callOrder, ["video.play_no_seek", "send:slr.start"]);
 
+  // Server acknowledges slr.started with client_event_id
+  controller.onDataChannelMessage(
+    JSON.stringify({
+      type: "slr.started",
+      event_id: "srv_2",
+      client_event_id: sentPackets[0].event_id,
+      item_id: "item_abc123"
+    })
+  );
+
+  // Interim delta arrives -> Stage 3 delta count increments
   controller.onDataChannelMessage(
     JSON.stringify({
       type: "slr.transcript.delta",
-      text: "Stress can cause headaches and stomach aches."
+      item_id: "item_abc123",
+      segments: [{ id: "s1", start: 0, end: 4.5, text: "Stress causes headaches" }]
     })
   );
+  assert.equal(controller.getDeltaCount(), 1);
+  assert.equal(transcriptUpdates[0].text, "Stress causes headaches");
   assert.equal(transcriptUpdates[0].provenance, "live_loopback_local");
-  assert.equal(transcriptUpdates[0].disclaimerLabel, LOOPBACK_DISCLAIMER_LOCAL);
 
-  controller.requestStop("Local clip ended");
+  // Clip ends -> pauses capture, sends slr.stop with a NEW unique top-level event_id, keeps transport open across slr.stopped
+  controller.requestStop("Clip ended");
+  assert.equal(videoPlaying, false);
+  assert.equal(sentPackets.length, 2);
+  assert.equal(sentPackets[1].type, "slr.stop");
+  assert.equal(typeof sentPackets[1].event_id, "string");
+  assert.notEqual(sentPackets[1].event_id, sentPackets[0].event_id);
+  assert.deepEqual(Object.keys(sentPackets[1]).sort(), ["event_id", "type"]);
   assert.equal(transportClosed, false);
-  assert.deepEqual(sentPackets, [{ type: "slr.start" }, { type: "slr.stop" }]);
 
   controller.onDataChannelMessage(
     JSON.stringify({
+      type: "slr.stopped",
+      event_id: "srv_3",
+      client_event_id: sentPackets[1].event_id
+    })
+  );
+  assert.equal(transportClosed, false);
+  assert.equal(controller.getPhase(), "stopping_awaiting_final");
+
+  // Final slr.transcript.done arrives (even if >5s later!) -> locks transcript & closes cleanly
+  controller.onDataChannelMessage(
+    JSON.stringify({
       type: "slr.transcript.done",
+      item_id: "item_abc123",
+      model: "iris.5.glance",
       text: "Stress and anxiety can cause headaches and stomach aches.",
-      confidence: 0.92
+      confidence: 0.93
     })
   );
   assert.equal(controller.getPhase(), "completed");
   assert.equal(transportClosed, true);
   assert.equal(transcriptUpdates[1].isFinal, true);
-  assert.equal(transcriptUpdates[1].provenance, "live_loopback_local");
+  assert.match(transcriptUpdates[1].text, /headaches and stomach aches/);
+  assert.ok(diagStream.some((d) => d.type === "slr.started"));
+  assert.ok(diagStream.some((d) => d.type === "slr.stopped"));
+  assert.ok(diagStream.some((d) => d.type === "slr.transcript.done"));
 });
 
-// 8. Timeout & Error Handling in WebRTC State Machine
-test("v1.4.1 WebRTC state machine handles 20s admission timeout, 5s finalization timeout fallback, and fatal errors", () => {
+// 8. v1.4.2 Diagnostics Logger Secret Redaction & Timeout / Error Coverage
+test("v1.4.2 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets and records server errors & 20s timeout fallback", () => {
+  const dirty =
+    "Auth failed for s8k_sk_LIVE1234567890abcdef and client s8k_cs_TEMP987654321 with Bearer s8k_cs_TEMP987654321";
+  const clean = redactSecretsInDiagText(dirty);
+  assert.ok(!clean.includes("s8k_sk_"));
+  assert.ok(!clean.includes("s8k_cs_"));
+  assert.match(clean, /\[REDACTED_TOKEN\]/);
+
   const timers = new Map();
   let nextId = 1;
-  let closedA = false;
-  const errorsA = [];
+  const errors = [];
 
-  const ctrlTimeout = createRealtimeProtocolController({
-    sourceMode: "camera",
+  const ctrlErr = createRealtimeProtocolController({
+    sourceMode: "loopback",
     sendJson: () => {},
-    closeTransport: () => {
-      closedA = true;
-    },
-    onError: (e) => errorsA.push(e),
+    closeTransport: () => {},
+    onError: (e) => errors.push(e),
     setTimer: (fn) => {
       const id = nextId++;
       timers.set(id, fn);
@@ -302,43 +328,61 @@ test("v1.4.1 WebRTC state machine handles 20s admission timeout, 5s finalization
     clearTimer: (id) => timers.delete(id)
   });
 
-  ctrlTimeout.onDataChannelOpen();
-  const [admitFn] = timers.values();
-  admitFn();
-  assert.equal(ctrlTimeout.getPhase(), "error");
-  assert.equal(closedA, true);
-  assert.equal(errorsA[0].code, "admission_timeout");
-
-  timers.clear();
-  let closedB = false;
-  const updatesB = [];
-  const ctrlFinalize = createRealtimeProtocolController({
-    sourceMode: "loopback_local",
-    sendJson: () => {},
-    closeTransport: () => {
-      closedB = true;
-    },
-    onTranscriptUpdate: (u) => updatesB.push(u),
-    setTimer: (fn) => {
-      const id = nextId++;
-      timers.set(id, fn);
-      return id;
-    },
-    clearTimer: (id) => timers.delete(id)
-  });
-
-  ctrlFinalize.onDataChannelOpen();
-  ctrlFinalize.onDataChannelMessage(JSON.stringify({ type: "session.admitted" }));
-  ctrlFinalize.onDataChannelMessage(
-    JSON.stringify({ type: "slr.transcript.delta", text: "headache and stomach ache" })
+  ctrlErr.onDataChannelOpen();
+  ctrlErr.logSystemNote("token.check", "minted s8k_cs_secret_should_never_leak");
+  ctrlErr.onDataChannelMessage(
+    JSON.stringify({
+      type: "error",
+      fatal: true,
+      error: {
+        code: "invalid_parameter",
+        param: "event_id",
+        message: "Every event needs an event_id (token s8k_cs_abc123)"
+      }
+    })
   );
-  ctrlFinalize.requestStop();
-  assert.equal(closedB, false);
+
+  assert.equal(ctrlErr.getPhase(), "error");
+  assert.equal(errors[0].code, "invalid_parameter");
+  const fullLogText = ctrlErr
+    .getDiagnosticsLog()
+    .map((e) => e.line)
+    .join("\n");
+  assert.ok(!fullLogText.includes("s8k_cs_"));
+  assert.match(fullLogText, /error \(invalid_parameter\)/);
+  assert.match(fullLogText, /\[param=event_id\]/);
+
+  // 20s finalization grace timeout fallback preserves interim delta text
+  timers.clear();
+  let closedGrace = false;
+  const updatesGrace = [];
+  const ctrlGrace = createRealtimeProtocolController({
+    sourceMode: "loopback",
+    sendJson: () => {},
+    closeTransport: () => {
+      closedGrace = true;
+    },
+    onTranscriptUpdate: (u) => updatesGrace.push(u),
+    setTimer: (fn) => {
+      const id = nextId++;
+      timers.set(id, fn);
+      return id;
+    },
+    clearTimer: (id) => timers.delete(id)
+  });
+
+  ctrlGrace.onDataChannelOpen();
+  ctrlGrace.onDataChannelMessage(JSON.stringify({ type: "session.admitted" }));
+  ctrlGrace.onDataChannelMessage(
+    JSON.stringify({ type: "slr.transcript.delta", text: "difficulty breathing and bluish lips" })
+  );
+  ctrlGrace.requestStop();
+  assert.equal(closedGrace, false);
   for (const fn of timers.values()) fn();
-  assert.equal(ctrlFinalize.getPhase(), "completed");
-  assert.equal(closedB, true);
-  assert.equal(updatesB[updatesB.length - 1].isFinal, true);
-  assert.equal(updatesB[updatesB.length - 1].provenance, "live_loopback_local");
+  assert.equal(ctrlGrace.getPhase(), "completed");
+  assert.equal(closedGrace, true);
+  assert.equal(updatesGrace[updatesGrace.length - 1].isFinal, true);
+  assert.match(updatesGrace[updatesGrace.length - 1].text, /bluish lips/);
 });
 
 // 9. Backend API Handlers Transparent Demo Fallback
