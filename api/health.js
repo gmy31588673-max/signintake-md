@@ -35,7 +35,7 @@ export default async function handler(req, res) {
   const urlObj = new URL(req.url || "/api/health", "http://localhost");
   const includeDiscovery = urlObj.searchParams.get("discover") === "1";
 
-  const usageRes = await signSpeakFetch("/usage", { method: "GET" });
+  const usageRes = await signSpeakFetch("/usage?start_time=" + (Math.floor(Date.now() / 1000) - 2592000), { method: "GET" });
 
   let discovery = null;
   if (includeDiscovery && usageRes.ok) {
