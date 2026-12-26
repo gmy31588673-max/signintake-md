@@ -1,21 +1,19 @@
-// SignIntake MD — Main Frontend Controller (v1.4.2 Protocol & Zero-Freeze Capture Fix)
+// SignIntake MD — Main Frontend Controller (v1.4.3 Direct video.captureStream(30) & RTP Watchdog Fix)
 //
-// Verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime):
-// 1. Top-level unique `event_id` (`crypto.randomUUID()`) automatically attached to every client event
-//    (`{ event_id, type: "slr.start" }` and `{ event_id, type: "slr.stop" }`), matching server
-//    `client_event_id` acknowledgements (`slr.started`, `slr.stopped`).
-// 2. Zero-Freeze Loopback Capture (`prepareLoopbackMediaStream` + `onAdmitted`):
-//    - Freshly loads video paused at `0.0s` (`loadeddata`) BEFORE minting token / SDP / Waiting Room.
-//    - Streams via a `<=640px` even-dimension `canvas.captureStream(30)` frame bridge (with fallback to
-//      `video.captureStream(30)`), eliminating Chromium's `HTMLVideoElement.captureStream` pause/seek
-//      track freeze and normalizing 1080p local files to Sign-Speak's recommended 640px WebRTC size.
-//    - On `session.admitted`, calls `video.play()` directly from `0.0s` with ZERO `currentTime` seeking.
-//      Applies identically to built-in CDC clips and browser-only `blob:` Local Unseen Files.
-// 3. Generous Finalization Grace (`20,000 ms` after `slr.stop` / `slr.stopped`) so `iris.5.gaze` and
-//    longer 28s utterances across international RTT never get cut off prematurely at 5s.
-// 4. Token-Redacted Raw DataChannel & Outbound RTP Diagnostics Panel (`redactSecretsInDiagText`):
-//    - Logs every `OUT ->`, `IN <-` (including payload keys, `event_id`, `client_event_id`, `item_id`,
-//      and errors), and `RTP · framesSent` snapshot while scrubbing any `s8k_sk_` / `s8k_cs_` / `Bearer` secrets.
+// Verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime)
+// and live v1.4.2 RTP diagnostics (`framesSent=0` caused by detached offscreen `<canvas>` bridge):
+// 1. Direct `HTMLVideoElement.captureStream(30)` Unified Pipeline (`captureVideoElementStream` + `prepareLoopbackMediaStream`):
+//    - Removes all `<canvas>` bridging; streams directly from the DOM `<video>` element for both built-in
+//      public-domain CDC clips and browser-only `blob:` Local Unseen Files (`<=640px` handled by source file).
+//    - Loads `<video>` paused at `0.0s` (`loadeddata`) prior to token minting / SDP, verifies `addTrack()`
+//      and `RTCRtpSender` attachment before `session.admitted`, and calls `video.play()` on `session.admitted`
+//      with ZERO `currentTime` seeking.
+// 2. Outbound RTP `framesSent` Telemetry & 3-Second Zero-Frame `replaceTrack()` Auto-Recovery (`createOutboundFramesWatchdog`):
+//    - Monitors `pc.getStats()` `outbound-rtp` (`framesSent`, `bytesSent`) after `video.play()`.
+//    - If `framesSent === 0` after 3.0s of playback, surfaces an immediate diagnostic notice and automatically
+//      re-captures a fresh playing `video.captureStream(30)` track and swaps it via `RTCRtpSender.replaceTrack()`.
+// 3. Preserves unique top-level `event_id` (`crypto.randomUUID()`) on `slr.start`/`slr.stop`, 20s finalization
+//    grace window for `slr.transcript.done`, 4-way Loopback Clip Selector, and token-redacted diagnostics log.
 
 import { PUBLIC_DOMAIN_ASL_SAMPLES, NURSE_QUICK_PROMPTS } from "./samples.js";
 import { extractStructuredTriage, buildVttFromSegments } from "./triage-extractor.js";
@@ -679,10 +677,11 @@ const state = {
   webrtcPc: null,
   webrtcDc: null,
   webrtcStream: null,
+  webrtcExtraStreams: [],
+  webrtcSender: null,
+  webrtcWatchdog: null,
   webrtcController: null,
   webrtcEndedHandler: null,
-  webrtcCanvasPumpId: null,
-  webrtcRtpStatsTimerId: null,
   webrtcDiagLines: []
 };
 
@@ -817,7 +816,8 @@ function showBanner(title, descHtml) {
 }
 
 function refreshLoopbackSelectorUI() {
-  const sourceKey = el("loopback-source-select")?.value || "sample-1";
+  if (typeof document === "undefined") return;
+  const sourceKey = el("loopback-source-select")?.value || state.loopbackSourceKey || "sample-1";
   state.loopbackSourceKey = sourceKey;
 
   const isLocal = sourceKey === "local-file";
@@ -1598,24 +1598,345 @@ async function handleTranslateUploadedFile() {
   }
 }
 
-// 9. Live WebRTC Streaming (Real Camera Beta + Zero-Seek Paused-to-Admitted Loopback Self-Test)
-function stopCanvasPump() {
-  if (state.webrtcCanvasPumpId !== null) {
-    clearInterval(state.webrtcCanvasPumpId);
-    state.webrtcCanvasPumpId = null;
+// 9. Live WebRTC Streaming (Real Camera Beta + Direct video.captureStream(30) Loopback + 3s framesSent Watchdog)
+export function captureVideoElementStream(video, fps = 30) {
+  if (
+    !video ||
+    (typeof video.captureStream !== "function" &&
+      typeof video.mozCaptureStream !== "function")
+  ) {
+    throw new Error(
+      "This browser does not support HTMLVideoElement.captureStream(). Open SignIntake MD in desktop Chrome or Edge."
+    );
   }
+
+  const stream =
+    typeof video.captureStream === "function"
+      ? video.captureStream(fps)
+      : video.mozCaptureStream(fps);
+
+  const videoTracks =
+    stream && typeof stream.getVideoTracks === "function" ? stream.getVideoTracks() : [];
+  if (!stream || videoTracks.length === 0) {
+    throw new Error(
+      "video.captureStream(30) produced 0 video tracks; verify MP4/WebM video codec in desktop Chrome or Edge."
+    );
+  }
+
+  const videoTrack = videoTracks[0];
+  videoTrack.enabled = true;
+  return { stream, videoTrack };
 }
 
-function stopRtpStatsTimer() {
-  if (state.webrtcRtpStatsTimerId !== null) {
-    clearInterval(state.webrtcRtpStatsTimerId);
-    state.webrtcRtpStatsTimerId = null;
+export function attachVideoTrackAndVerifySender(pc, mediaStream, logNote = () => {}) {
+  if (!pc || typeof pc.addTrack !== "function") {
+    throw new Error("Invalid RTCPeerConnection: addTrack() is unavailable.");
   }
+  const videoTracks =
+    mediaStream && typeof mediaStream.getVideoTracks === "function"
+      ? mediaStream.getVideoTracks()
+      : [];
+  if (videoTracks.length === 0) {
+    throw new Error("MediaStream has 0 video tracks before RTCPeerConnection.addTrack().");
+  }
+
+  const primaryTrack = videoTracks[0];
+  primaryTrack.enabled = true;
+  const sender = pc.addTrack(primaryTrack, mediaStream);
+  const sendersList = typeof pc.getSenders === "function" ? pc.getSenders() : [sender];
+
+  if (
+    !sender ||
+    !sendersList.includes(sender) ||
+    (sender.track && sender.track !== primaryTrack)
+  ) {
+    throw new Error(
+      "RTCPeerConnection.addTrack() failed to attach an active video RTCRtpSender prior to session.admitted."
+    );
+  }
+
+  logNote(
+    "sender.verified",
+    `pre-admitted addTrack ok (track=${primaryTrack.id || "video-0"} state=${
+      primaryTrack.readyState || "live"
+    } enabled=${Boolean(primaryTrack.enabled)})`
+  );
+  return { sender, track: primaryTrack };
+}
+
+export async function readOutboundVideoStats(pc) {
+  const snapshot = {
+    foundReport: false,
+    framesSent: 0,
+    bytesSent: 0,
+    packetsSent: 0,
+    framesEncoded: 0,
+    frameWidth: null,
+    frameHeight: null,
+    qualityLimitationReason: null
+  };
+  if (!pc || typeof pc.getStats !== "function") {
+    return snapshot;
+  }
+
+  const stats = await pc.getStats();
+  if (!stats || typeof stats.forEach !== "function") {
+    return snapshot;
+  }
+
+  stats.forEach((report) => {
+    const isVideoOutbound =
+      report &&
+      report.type === "outbound-rtp" &&
+      !report.isRemote &&
+      (report.kind === "video" ||
+        report.mediaType === "video" ||
+        (!report.kind && !report.mediaType));
+    if (isVideoOutbound) {
+      snapshot.foundReport = true;
+      snapshot.framesSent += Number(report.framesSent ?? 0);
+      snapshot.bytesSent += Number(report.bytesSent ?? 0);
+      snapshot.packetsSent += Number(report.packetsSent ?? 0);
+      snapshot.framesEncoded += Number(report.framesEncoded ?? 0);
+      if (report.frameWidth) snapshot.frameWidth = report.frameWidth;
+      if (report.frameHeight) snapshot.frameHeight = report.frameHeight;
+      if (report.qualityLimitationReason) {
+        snapshot.qualityLimitationReason = report.qualityLimitationReason;
+      }
+    }
+  });
+
+  return snapshot;
+}
+
+export function createOutboundFramesWatchdog({
+  pc,
+  sender,
+  isActive = () => true,
+  recaptureTrack = null,
+  onExtraStream = () => {},
+  onLog = () => {},
+  onZeroFramesWarning = () => {},
+  onRecovered = () => {},
+  watchdogDelayMs = 3_000,
+  postReplaceCheckMs = 2_500,
+  pollIntervalMs = 1_500,
+  maxPollTicks = 30,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id),
+  setTick = (fn, ms) => setInterval(fn, ms),
+  clearTick = (id) => clearInterval(id)
+}) {
+  let stopped = false;
+  let watchdogTimerId = null;
+  let postReplaceTimerId = null;
+  let pollIntervalId = null;
+  let pollTicks = 0;
+  let replaceAttempted = false;
+  let replaceSucceeded = false;
+  let recoveredAfterReplace = false;
+  let lastFramesSent = 0;
+
+  function formatStatsLine(snap) {
+    const res =
+      snap.frameWidth && snap.frameHeight ? ` ${snap.frameWidth}x${snap.frameHeight}` : "";
+    const limit =
+      snap.qualityLimitationReason && snap.qualityLimitationReason !== "none"
+        ? ` limit=${snap.qualityLimitationReason}`
+        : "";
+    return `framesSent=${snap.framesSent} bytesSent=${snap.bytesSent}${res}${limit}`;
+  }
+
+  function stopPollingOnly() {
+    if (pollIntervalId !== null) {
+      clearTick(pollIntervalId);
+      pollIntervalId = null;
+    }
+  }
+
+  async function pollOnce() {
+    if (stopped || !isActive()) return null;
+    pollTicks += 1;
+    if (pollTicks > maxPollTicks) {
+      stopPollingOnly();
+      return null;
+    }
+    try {
+      const snap = await readOutboundVideoStats(pc);
+      if (stopped || !isActive()) return snap;
+      lastFramesSent = snap.framesSent;
+      onLog("rtp.outbound", formatStatsLine(snap));
+
+      if (replaceAttempted && !recoveredAfterReplace && snap.framesSent > 0) {
+        recoveredAfterReplace = true;
+        onLog(
+          "rtp.recovered",
+          `framesSent=${snap.framesSent} climbing after sender.replaceTrack() fallback`
+        );
+        onRecovered(
+          `Recovered via replaceTrack() — outbound framesSent=${snap.framesSent} actively streaming`
+        );
+      }
+      return snap;
+    } catch (err) {
+      onLog("rtp.stats_error", err?.message || "pc.getStats() failed");
+      return null;
+    }
+  }
+
+  async function runPostReplaceVerification() {
+    if (stopped || !isActive()) return null;
+    try {
+      const postSnap = await readOutboundVideoStats(pc);
+      if (stopped || !isActive()) return postSnap;
+      lastFramesSent = postSnap.framesSent;
+
+      if (postSnap.framesSent > 0) {
+        if (!recoveredAfterReplace) {
+          recoveredAfterReplace = true;
+          onLog(
+            "rtp.recovered",
+            `framesSent=${postSnap.framesSent} bytesSent=${postSnap.bytesSent} confirmed after replaceTrack()`
+          );
+          onRecovered(
+            `Recovered via replaceTrack() — outbound framesSent=${postSnap.framesSent} actively streaming`
+          );
+        }
+      } else {
+        onLog(
+          "rtp.still_zero_after_replace",
+          `framesSent=0 bytesSent=${postSnap.bytesSent} after replaceTrack() — keep tab in foreground desktop Chrome/Edge & verify H.264/VP8 clip`
+        );
+        onZeroFramesWarning(
+          "WebRTC Diagnostic: framesSent is still 0 after replaceTrack() fallback. Keep this browser tab in foreground desktop Chrome/Edge and use an H.264/VP8 ≤640px video."
+        );
+      }
+      return postSnap;
+    } catch (err) {
+      onLog("rtp.stats_error", err?.message || "post-replace getStats failed");
+      return null;
+    }
+  }
+
+  async function runThreeSecondCheck() {
+    if (stopped || !isActive()) return null;
+    let snap;
+    try {
+      snap = await readOutboundVideoStats(pc);
+    } catch (err) {
+      onLog("rtp.stats_error", err?.message || "3s watchdog getStats failed");
+      return null;
+    }
+    if (stopped || !isActive()) return snap;
+    lastFramesSent = snap.framesSent;
+
+    if (snap.framesSent > 0) {
+      onLog(
+        "rtp.watchdog_3s_ok",
+        `Direct video.captureStream(30) healthy at 3s (${formatStatsLine(snap)})`
+      );
+      return snap;
+    }
+
+    replaceAttempted = true;
+    const canReplace = Boolean(
+      sender &&
+        typeof sender.replaceTrack === "function" &&
+        typeof recaptureTrack === "function"
+    );
+
+    onLog(
+      "rtp.zero_frames_3s",
+      `framesSent=0 bytesSent=${snap.bytesSent} at 3.0s post-play -> ${
+        canReplace ? "attempting sender.replaceTrack() fallback" : "replaceTrack unavailable"
+      }`
+    );
+    onZeroFramesWarning(
+      canReplace
+        ? "WebRTC Diagnostic: 0 frames sent 3s after play() — auto-attempting RTCRtpSender.replaceTrack() fallback..."
+        : "WebRTC Diagnostic: 0 frames sent 3s after play() and RTCRtpSender.replaceTrack() is unavailable."
+    );
+
+    if (!canReplace) {
+      return snap;
+    }
+
+    try {
+      const fresh = await recaptureTrack();
+      if (stopped || !isActive()) return snap;
+      const freshTrack = fresh?.videoTrack || fresh?.track || null;
+      if (!freshTrack) {
+        throw new Error("recaptureTrack() returned no videoTrack.");
+      }
+      if (fresh?.stream) {
+        onExtraStream(fresh.stream);
+      }
+      freshTrack.enabled = true;
+      await sender.replaceTrack(freshTrack);
+      replaceSucceeded = true;
+      onLog(
+        "rtp.replace_track_ok",
+        `sender.replaceTrack(${freshTrack.id || "video-rebound"}) succeeded (state=${
+          freshTrack.readyState || "live"
+        })`
+      );
+    } catch (err) {
+      onLog("rtp.replace_track_failed", err?.message || "sender.replaceTrack() rejected");
+      onZeroFramesWarning(
+        `WebRTC Diagnostic: framesSent=0 at 3s and replaceTrack() fallback failed (${
+          err?.message || "unknown error"
+        }).`
+      );
+      return snap;
+    }
+
+    postReplaceTimerId = setTimer(() => {
+      runPostReplaceVerification().catch(() => {});
+    }, postReplaceCheckMs);
+
+    return snap;
+  }
+
+  return {
+    start() {
+      if (stopped) return;
+      pollIntervalId = setTick(() => {
+        pollOnce().catch(() => {});
+      }, pollIntervalMs);
+      watchdogTimerId = setTimer(() => {
+        runThreeSecondCheck().catch(() => {});
+      }, watchdogDelayMs);
+    },
+    stop() {
+      stopped = true;
+      stopPollingOnly();
+      if (watchdogTimerId !== null) {
+        clearTimer(watchdogTimerId);
+        watchdogTimerId = null;
+      }
+      if (postReplaceTimerId !== null) {
+        clearTimer(postReplaceTimerId);
+        postReplaceTimerId = null;
+      }
+    },
+    pollOnce,
+    runThreeSecondCheck,
+    runPostReplaceVerification,
+    getState: () => ({
+      stopped,
+      replaceAttempted,
+      replaceSucceeded,
+      recoveredAfterReplace,
+      lastFramesSent
+    })
+  };
 }
 
 function teardownWebRtcTransport(restoreSamplePreview = false) {
-  stopCanvasPump();
-  stopRtpStatsTimer();
+  if (state.webrtcWatchdog) {
+    state.webrtcWatchdog.stop();
+    state.webrtcWatchdog = null;
+  }
 
   const video = el("patient-video");
   if (video && state.webrtcEndedHandler) {
@@ -1638,14 +1959,23 @@ function teardownWebRtcTransport(restoreSamplePreview = false) {
     } catch {}
     state.webrtcPc = null;
   }
-  if (state.webrtcStream) {
-    state.webrtcStream.getTracks().forEach((t) => {
-      try {
-        t.stop();
-      } catch {}
-    });
-    state.webrtcStream = null;
-  }
+  state.webrtcSender = null;
+
+  const streamsToStop = [
+    ...(state.webrtcStream ? [state.webrtcStream] : []),
+    ...(Array.isArray(state.webrtcExtraStreams) ? state.webrtcExtraStreams : [])
+  ];
+  streamsToStop.forEach((s) => {
+    if (s && typeof s.getTracks === "function") {
+      s.getTracks().forEach((t) => {
+        try {
+          t.stop();
+        } catch {}
+      });
+    }
+  });
+  state.webrtcStream = null;
+  state.webrtcExtraStreams = [];
 
   if (video && video.srcObject) {
     video.srcObject = null;
@@ -1684,46 +2014,72 @@ function requestGracefulStopLiveSession() {
   }
 }
 
-// Loads loopback clip cleanly at 0.0s in PAUSED state (`loadeddata`) — NEVER plays before session.admitted
-// and NEVER calls `video.currentTime = 0` seek after captureStream is wired!
-// Uses a `<=640px` even-dimension canvas.captureStream(30) bridge (falling back to video.captureStream(30))
-// so Chromium never freezes on paused/blob media elements and 1080p local files stream cleanly at 30fps.
-async function prepareLoopbackMediaStream(video, sourceDescriptor, logMediaNote) {
+// Unified direct `video.captureStream(30)` setup for BOTH built-in CDC clips and browser-only `blob:` Local Unseen Files.
+// - Never creates or bridges through any `<canvas>` element (`<=640px` width is handled by source file preparation).
+// - Loads `<video>` cleanly at `0.0s` in PAUSED state (`loadeddata`), NEVER plays before `session.admitted`,
+//   and NEVER seeks `video.currentTime` after `captureStream(30)` is bound.
+export async function prepareLoopbackMediaStream(
+  video,
+  sourceDescriptor,
+  {
+    logMediaNote = () => {},
+    checkAssetFn = checkLocalAssetExists,
+    localFile = state.loopbackLocalFile,
+    localBlobUrl = state.loopbackLocalBlobUrl,
+    setLocalBlobUrl = (u) => {
+      state.loopbackLocalBlobUrl = u;
+    },
+    onLocalDurationResolved = (dur) => {
+      state.loopbackLocalDurationSec = dur;
+      refreshLoopbackSelectorUI();
+    }
+  } = {}
+) {
   let playbackUrl;
   if (sourceDescriptor.isLocalFile) {
-    if (!state.loopbackLocalBlobUrl && state.loopbackLocalFile) {
-      state.loopbackLocalBlobUrl = URL.createObjectURL(state.loopbackLocalFile);
+    let resolvedBlobUrl = localBlobUrl;
+    if (!resolvedBlobUrl && localFile && typeof URL !== "undefined" && URL.createObjectURL) {
+      resolvedBlobUrl = URL.createObjectURL(localFile);
+      setLocalBlobUrl(resolvedBlobUrl);
     }
-    if (!state.loopbackLocalBlobUrl) {
+    if (!resolvedBlobUrl) {
       throw new Error("No local video file selected for Loopback Self-Test.");
     }
-    playbackUrl = state.loopbackLocalBlobUrl;
+    playbackUrl = resolvedBlobUrl;
   } else {
-    const hasClip = await checkLocalAssetExists(sourceDescriptor.clipPath, "video/");
+    const hasClip = await checkAssetFn(sourceDescriptor.clipPath, "video/");
     if (!hasClip) {
       throw new Error(
         `Missing ${sourceDescriptor.clipPath}. Place the trimmed public-domain CDC MP4 in /public/clips/ first.`
       );
     }
-    playbackUrl = new URL(sourceDescriptor.clipPath, window.location.origin).href;
+    const baseOrigin =
+      typeof window !== "undefined" && window.location?.origin
+        ? window.location.origin
+        : "https://signintake-md.vercel.app";
+    playbackUrl = new URL(sourceDescriptor.clipPath, baseOrigin).href;
   }
 
-  // Freshly reset decoder to 0.0s BEFORE captureStream is ever created (zero post-capture seeking)
-  stopCanvasPump();
+  // Reset `<video>` to 0.0s BEFORE calling captureStream(30) — zero post-capture seeking
   video.pause();
   video.srcObject = null;
   video.controls = true;
   video.muted = true;
   video.loop = false;
+  video.playsInline = true;
   video.preload = "auto";
-  video.removeAttribute("src");
-  video.load();
   video.src = playbackUrl;
-  video.load();
+  if (typeof video.load === "function") {
+    video.load();
+  }
 
   await new Promise((resolve, reject) => {
     const isReady = () =>
-      video.readyState >= 2 && Number.isFinite(video.duration) && video.duration > 0;
+      video.readyState >= 2 &&
+      Number.isFinite(video.duration) &&
+      video.duration > 0 &&
+      (!("videoWidth" in video) || Number(video.videoWidth) > 0);
+
     if (isReady()) {
       resolve();
       return;
@@ -1754,115 +2110,57 @@ async function prepareLoopbackMediaStream(video, sourceDescriptor, logMediaNote)
   const actualDuration = Number(video.duration);
   const recheck = resolveLoopbackSourceDescriptor({
     sourceKey: sourceDescriptor.key,
-    localFile: state.loopbackLocalFile,
+    localFile,
     detectedDurationSec: actualDuration
   });
   if (!recheck.ok) {
     throw new Error(recheck.error);
   }
   if (sourceDescriptor.isLocalFile) {
-    state.loopbackLocalDurationSec = actualDuration;
-    refreshLoopbackSelectorUI();
+    onLocalDurationResolved(actualDuration);
   }
 
-  const canvasProbe = document.createElement("canvas");
-  if (typeof canvasProbe.captureStream === "function") {
-    const rawW = video.videoWidth || 640;
-    const rawH = video.videoHeight || 360;
-    const scale = rawW > 640 ? 640 / rawW : 1;
-    canvasProbe.width = Math.max(2, Math.round(rawW * scale) & ~1);
-    canvasProbe.height = Math.max(2, Math.round(rawH * scale) & ~1);
-    const ctx = canvasProbe.getContext("2d");
-    ctx.drawImage(video, 0, 0, canvasProbe.width, canvasProbe.height);
-
-    const canvasStream = canvasProbe.captureStream(30);
-    if (canvasStream && canvasStream.getVideoTracks().length > 0) {
-      logMediaNote(
-        "media.paused_ready",
-        `zero-seek 30fps frame bridge primed while paused at ${video.currentTime.toFixed(2)}s (${
-          canvasProbe.width
-        }x${canvasProbe.height}, ${actualDuration.toFixed(1)}s)`
-      );
-      return {
-        stream: canvasStream,
-        durationSec: actualDuration,
-        startPlaybackOnAdmitted: () => {
-          stopCanvasPump();
-          const drawFrame = () => {
-            if (!video.paused && !video.ended) {
-              try {
-                ctx.drawImage(video, 0, 0, canvasProbe.width, canvasProbe.height);
-              } catch {}
-            }
-          };
-          state.webrtcCanvasPumpId = setInterval(drawFrame, 33);
-          // Play directly from paused 0.0s WITHOUT seeking currentTime!
-          video.play().then(drawFrame).catch((err) => {
-            logMediaNote("media.play_error", err?.message || "video.play() rejected");
-          });
-        }
-      };
-    }
-  }
-
-  if (
-    typeof video.captureStream !== "function" &&
-    typeof video.mozCaptureStream !== "function"
-  ) {
-    throw new Error(
-      "This browser does not support captureStream(). Open SignIntake MD in desktop Chrome or Edge."
+  const rawW = Number(video.videoWidth) || 0;
+  const rawH = Number(video.videoHeight) || 0;
+  if (rawW > 640) {
+    logMediaNote(
+      "media.resolution_notice",
+      `source is ${rawW}x${rawH} (>640px; streaming direct video.captureStream(30) without canvas bridge — pre-scaled ≤640px file recommended if uplink is slow)`
     );
   }
 
-  const nativeStream =
-    typeof video.captureStream === "function"
-      ? video.captureStream(30)
-      : video.mozCaptureStream(30);
-
-  if (!nativeStream || nativeStream.getVideoTracks().length === 0) {
-    throw new Error("captureStream(30) produced 0 video tracks; open in desktop Chrome or Edge.");
-  }
-
+  const { stream, videoTrack } = captureVideoElementStream(video, 30);
+  const dimLabel = rawW && rawH ? `${rawW}x${rawH}, ` : "";
   logMediaNote(
     "media.paused_ready",
-    `native video.captureStream(30) ready while paused at ${video.currentTime.toFixed(2)}s`
+    `direct video.captureStream(30) ready while paused at ${(Number(video.currentTime) || 0).toFixed(
+      2
+    )}s (${dimLabel}${actualDuration.toFixed(1)}s, track=${videoTrack.id || "video-0"}:${
+      videoTrack.readyState || "live"
+    })`
   );
+
   return {
-    stream: nativeStream,
+    stream,
+    videoTrack,
     durationSec: actualDuration,
-    startPlaybackOnAdmitted: () => {
-      video.play().catch((err) => {
+    startPlaybackOnAdmitted: async () => {
+      // Play directly from paused 0.0s WITHOUT assigning or seeking video.currentTime
+      try {
+        await video.play();
+      } catch (err) {
         logMediaNote("media.play_error", err?.message || "video.play() rejected");
-      });
+      }
+    },
+    recaptureFreshVideoTrack: async () => {
+      if (video.paused && !video.ended) {
+        try {
+          await video.play();
+        } catch {}
+      }
+      return captureVideoElementStream(video, 30);
     }
   };
-}
-
-function startOutboundRtpTelemetryProbe(pc) {
-  if (!pc || typeof pc.getStats !== "function") return;
-  stopRtpStatsTimer();
-  let ticks = 0;
-  state.webrtcRtpStatsTimerId = setInterval(async () => {
-    const activeCtrl = state.webrtcController;
-    if (!state.webrtcPc || state.webrtcPc !== pc || !activeCtrl) return;
-    const phase = activeCtrl.getPhase();
-    if (phase !== "active_signing" && phase !== "stopping_awaiting_final") return;
-    ticks += 1;
-    if (ticks > 15) return;
-    try {
-      const stats = await pc.getStats();
-      stats.forEach((report) => {
-        if (report.type === "outbound-rtp" && report.kind === "video") {
-          const frames = report.framesSent ?? report.packetsSent ?? 0;
-          const res =
-            report.frameWidth && report.frameHeight
-              ? ` ${report.frameWidth}x${report.frameHeight}`
-              : "";
-          activeCtrl.logSystemNote("rtp.outbound", `framesSent=${frames}${res}`);
-        }
-      });
-    } catch {}
-  }, 2500);
 }
 
 async function startRealtimeWebRtcSession(mode = "camera") {
@@ -1905,7 +2203,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
 
   clearUiDiagLog();
   appendUiDiagLine(
-    `[+0.00s] SYS · session.init · mode=${controllerMode}${
+    `[+0.00s] SYS · session.init · mode=${controllerMode} capture=direct_video_captureStream_30${
       isLoopback ? ` (${disclaimerText})` : " (Live Webcam Beta)"
     }`
   );
@@ -1931,12 +2229,12 @@ async function startRealtimeWebRtcSession(mode = "camera") {
   if (isLoopback) {
     if (loopbackDesc.isLocalFile) {
       el("sample-attribution-line").innerHTML =
-        `<strong>WebRTC Source:</strong> ${escapeHtml(disclaimerText)} · Browser-only <code>blob:</code> stream of <code>${escapeHtml(
+        `<strong>WebRTC Source:</strong> ${escapeHtml(disclaimerText)} · Browser-only <code>blob:</code> direct <code>video.captureStream(30)</code> of <code>${escapeHtml(
           loopbackDesc.fileName
         )}</code> (never uploaded to server storage).`;
     } else {
       el("sample-attribution-line").innerHTML =
-        `<strong>WebRTC Source:</strong> ${escapeHtml(disclaimerText)} · Streaming same-origin <code>${escapeHtml(
+        `<strong>WebRTC Source:</strong> ${escapeHtml(disclaimerText)} · Direct <code>video.captureStream(30)</code> of same-origin <code>${escapeHtml(
           loopbackDesc.clipPath
         )}</code> (U.S. CDC 17 U.S.C. § 105).`;
     }
@@ -1945,27 +2243,31 @@ async function startRealtimeWebRtcSession(mode = "camera") {
   updateWebRtcStageUI({
     step: 1,
     detail: isLoopback
-      ? `Loading clip paused at 0.0s (${disclaimerText})...`
+      ? `Loading clip paused at 0.0s for direct video.captureStream(30) (${disclaimerText})...`
       : "Requesting webcam (640×480 @ 30 fps) & minting 60s ephemeral token...",
     variant: "working"
   });
   setRecognitionStatus(
-    isLoopback ? "Preparing Paused Loopback Clip..." : "Starting Live Webcam (Beta)...",
+    isLoopback ? "Preparing Direct captureStream(30)..." : "Starting Live Webcam (Beta)...",
     "working"
   );
 
   try {
     let mediaStream;
     let streamDurationSec = 60;
-    let startLoopbackPlayback = () => {};
+    let startLoopbackPlayback = async () => {};
+    let recaptureFreshTrackFn = null;
 
     if (isLoopback) {
-      const prep = await prepareLoopbackMediaStream(video, loopbackDesc, (tag, summary) => {
-        appendUiDiagLine(`[+0.05s] SYS · ${tag} · ${summary}`);
+      const prep = await prepareLoopbackMediaStream(video, loopbackDesc, {
+        logMediaNote: (tag, summary) => {
+          appendUiDiagLine(`[+0.05s] SYS · ${tag} · ${summary}`);
+        }
       });
       mediaStream = prep.stream;
       streamDurationSec = prep.durationSec || loopbackDesc.durationSec || 28;
       startLoopbackPlayback = prep.startPlaybackOnAdmitted;
+      recaptureFreshTrackFn = prep.recaptureFreshVideoTrack;
     } else {
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
@@ -1974,6 +2276,12 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       video.srcObject = mediaStream;
       video.muted = true;
       await video.play();
+      recaptureFreshTrackFn = async () => {
+        const liveTrack = mediaStream.getVideoTracks()[0];
+        if (!liveTrack) throw new Error("No active webcam video track to clone.");
+        const cloned = typeof liveTrack.clone === "function" ? liveTrack.clone() : liveTrack;
+        return { stream: null, videoTrack: cloned };
+      };
       appendUiDiagLine("[+0.10s] SYS · media.webcam_ready · getUserMedia 640x480@30fps active");
     }
     state.webrtcStream = mediaStream;
@@ -2014,7 +2322,16 @@ async function startRealtimeWebRtcSession(mode = "camera") {
           : [{ urls: "stun:stun.cloudflare.com:3478" }]
     });
     state.webrtcPc = pc;
-    mediaStream.getVideoTracks().forEach((track) => pc.addTrack(track, mediaStream));
+
+    // Pre-admission invariant: verify video track is added via addTrack() and RTCRtpSender exists
+    const { sender: videoSender } = attachVideoTrackAndVerifySender(
+      pc,
+      mediaStream,
+      (tag, summary) => {
+        appendUiDiagLine(`[+0.28s] SYS · ${tag} · ${summary}`);
+      }
+    );
+    state.webrtcSender = videoSender;
 
     const dc = pc.createDataChannel("sign-speak-events");
     state.webrtcDc = dc;
@@ -2035,6 +2352,32 @@ async function startRealtimeWebRtcSession(mode = "camera") {
         setRecognitionStatus(detail, variant === "error" ? "error" : variant);
       },
       onAdmitted: () => {
+        const senderStillPresent = Boolean(
+          videoSender &&
+            (typeof pc.getSenders !== "function" || pc.getSenders().includes(videoSender))
+        );
+        const trackState = videoSender?.track?.readyState || "missing";
+        appendUiDiagLine(
+          `[admitted] SYS · admitted.sender_check · senderPresent=${senderStillPresent} trackState=${trackState}`
+        );
+        if (
+          senderStillPresent &&
+          (trackState === "ended" || trackState === "missing") &&
+          typeof recaptureFreshTrackFn === "function"
+        ) {
+          recaptureFreshTrackFn()
+            .then((fresh) => {
+              if (fresh?.stream) state.webrtcExtraStreams.push(fresh.stream);
+              if (fresh?.videoTrack) return videoSender.replaceTrack(fresh.videoTrack);
+            })
+            .then(() => {
+              appendUiDiagLine(
+                "[admitted] SYS · admitted.track_rebound · replaced ended waiting-room track via replaceTrack()"
+              );
+            })
+            .catch(() => {});
+        }
+
         if (isLoopback) {
           state.webrtcEndedHandler = () => {
             if (state.webrtcController) {
@@ -2052,15 +2395,69 @@ async function startRealtimeWebRtcSession(mode = "camera") {
           video.addEventListener("ended", state.webrtcEndedHandler, { once: true });
           startLoopbackPlayback();
           appendUiDiagLine(
-            `[admitted] SYS · media.play_no_seek · video.play() started from ${video.currentTime.toFixed(
+            `[admitted] SYS · media.play_no_seek · direct video.play() started from ${video.currentTime.toFixed(
               2
             )}s`
           );
         }
-        startOutboundRtpTelemetryProbe(pc);
+
+        const watchdog = createOutboundFramesWatchdog({
+          pc,
+          sender: videoSender,
+          isActive: () =>
+            Boolean(
+              state.webrtcController &&
+                state.webrtcPc === pc &&
+                state.webrtcController.getPhase() === "active_signing"
+            ),
+          recaptureTrack: recaptureFreshTrackFn,
+          onExtraStream: (extraStream) => {
+            state.webrtcExtraStreams.push(extraStream);
+          },
+          onLog: (tag, summary) => {
+            if (state.webrtcController) {
+              state.webrtcController.logSystemNote(tag, summary);
+            } else {
+              appendUiDiagLine(`[rtp] SYS · ${tag} · ${summary}`);
+            }
+          },
+          onZeroFramesWarning: (warnMsg) => {
+            if (el("webrtc-detail-text")) {
+              el("webrtc-detail-text").textContent = warnMsg;
+            }
+            const alertBox = el("clinical-alert-box");
+            if (alertBox) {
+              alertBox.textContent = warnMsg;
+              alertBox.classList.remove("hidden");
+            }
+          },
+          onRecovered: (recMsg) => {
+            if (el("webrtc-detail-text")) {
+              el("webrtc-detail-text").textContent = recMsg;
+            }
+            const alertBox = el("clinical-alert-box");
+            if (alertBox && alertBox.textContent.startsWith("WebRTC Diagnostic:")) {
+              alertBox.classList.add("hidden");
+            }
+          }
+        });
+        state.webrtcWatchdog = watchdog;
+        watchdog.start();
       },
       onStopCapture: () => {
-        stopCanvasPump();
+        if (state.webrtcWatchdog) {
+          state.webrtcWatchdog.stop();
+        }
+        readOutboundVideoStats(pc)
+          .then((snap) => {
+            if (state.webrtcController) {
+              state.webrtcController.logSystemNote(
+                "rtp.final_snapshot",
+                `framesSent=${snap.framesSent} bytesSent=${snap.bytesSent}`
+              );
+            }
+          })
+          .catch(() => {});
         if (isLoopback && video) {
           video.pause();
         }

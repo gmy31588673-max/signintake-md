@@ -197,7 +197,7 @@
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, connects WebRTC (<code>POST /v1/realtime/calls</code>), keeps clip paused at <code>0.0s</code> until <code>session.admitted</code>, sends unique <code>event_id</code> on <code>slr.start</code> / <code>slr.stop</code>, and awaits <code>slr.transcript.done</code>.
+            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, attaches direct <code>video.captureStream(30)</code> to a verified <code>RTCRtpSender</code> while paused at <code>0.0s</code>, plays on <code>session.admitted</code> without seeking, monitors outbound <code>framesSent</code> (with 3s auto-<code>replaceTrack</code> fallback), and awaits <code>slr.transcript.done</code>.
           </p>
 
           <div class="live-mode-split">
@@ -236,7 +236,7 @@
 
               <div id="loopback-local-file-wrap" class="loopback-local-file-wrap hidden">
                 <label for="loopback-file-input" class="loopback-file-label">
-                  Pick local ASL clip (<code>.mp4</code> / <code>.webm</code>, max 60s &amp; ≤25 MB):
+                  Pick local ASL clip (<code>.mp4</code> / <code>.webm</code>, ≤640px width recommended, max 60s &amp; ≤25 MB):
                 </label>
                 <input
                   type="file"
@@ -244,7 +244,7 @@
                   accept="video/mp4,video/webm,video/quicktime"
                 />
                 <small class="loopback-privacy-hint">
-                  Browser-only <code>blob:</code> stream — never uploaded to or stored on any server.
+                  Browser-only <code>blob:</code> direct <code>video.captureStream(30)</code> (no canvas bridge; never uploaded to server).
                 </small>
               </div>
 
@@ -274,7 +274,7 @@
             </div>
           </div>
 
-          <!-- v1.4.2 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
+          <!-- v1.4.3 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
           <div id="webrtc-diag-panel" class="webrtc-diag-panel" role="region" aria-label="WebRTC DataChannel Event Diagnostics">
             <div class="webrtc-diag-header">
               <span class="diag-label">sign-speak-events DataChannel &amp; RTP Frame Log (Zero Tokens Logged)</span>
