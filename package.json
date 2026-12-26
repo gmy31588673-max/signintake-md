@@ -1,0 +1,14 @@
+{
+  "name": "signintake-md",
+  "version": "1.0.0",
+  "private": true,
+  "description": "SignIntake MD — Bidirectional ASL Emergency & Urgent Care Triage Workstation built on Sign-Speak IRIS 5 (/v1)",
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/verify.test.mjs",
+    "check": "node --check api/_utils.js && node --check api/health.js && node --check api/translate.js && node --check api/speech.js && node --check api/avatar.js && node --check api/realtime-token.js && node --check public/samples.js && node --check public/triage-extractor.js && node --check public/app.js"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
