@@ -1,14 +1,307 @@
-// SignIntake MD — Main Frontend Controller (v1.3 Final Release)
+// SignIntake MD — Main Frontend Controller (v1.4 Release)
 //
-// v1.3 Highlights:
-// 1. 3-Step Live Async Pipeline Tracker during 20–38s cold Sign-Speak REST jobs (shows real job ID + status).
-// 2. Active Segment Follow-Highlight as the ASL video plays (`timeupdate` syncs with `segments[]`).
-// 3. Honest Pre-Rendered Sign-Speak SLG Presets (`/public/avatars/<id>.mp4`) for the 4 standard ER nurse prompts
-//    (<0.2s playback, $0 quota, labeled `PRE-RENDERED VIA SIGN-SPEAK SLG`) with a 1-click `Re-render Live via API`
-//    override, while custom text input always runs live `POST /v1/sign/generations`!
+// v1.4 Upgrades:
+// 1. Official Sign-Speak /v1/realtime WebRTC Protocol State Machine (`createRealtimeProtocolController`):
+//    - Waits for `session.admitted` (after `session.created` / `session.waiting`) BEFORE sending `slr.start`.
+//    - Displays queue position (`queue_position`), 20s admission timeout, and DataChannel `error` events.
+//    - On stop / 28s loopback end / 60s quota cap, sends `slr.stop` and waits up to 5s for
+//      `slr.transcript.done` before closing the PeerConnection so final locked utterances are never lost.
+// 2. Zero-Camera Same-Origin WebRTC Loopback Self-Test:
+//    - Streams `/clips/cdc-emergency-redflags-28s.mp4` via `HTMLVideoElement.captureStream(30)` into the
+//      live Sign-Speak WebRTC session without opening any physical webcam.
+//    - Explicitly labeled `Loopback Self-Test · CDC Public Domain · Not a live camera` across video stage,
+//      nurse provenance badge, telemetry, and exported triage note.
 
 import { PUBLIC_DOMAIN_ASL_SAMPLES, NURSE_QUICK_PROMPTS } from "./samples.js";
 import { extractStructuredTriage, buildVttFromSegments } from "./triage-extractor.js";
+
+export const LOOPBACK_DISCLAIMER_LABEL =
+  "Loopback Self-Test · CDC Public Domain · Not a live camera";
+export const LOOPBACK_CLIP_PATH = "/clips/cdc-emergency-redflags-28s.mp4";
+
+// Pure, testable protocol state machine for Sign-Speak `sign-speak-events` WebRTC DataChannel
+export function createRealtimeProtocolController({
+  sourceMode = "camera", // "camera" | "loopback"
+  sendJson,
+  closeTransport,
+  onStageChange = () => {},
+  onAdmitted = () => {},
+  onTranscriptUpdate = () => {},
+  onError = () => {},
+  admissionTimeoutMs = 20_000,
+  finalizeTimeoutMs = 5_000,
+  maxActiveDurationMs = 60_000,
+  setTimer = (fn, ms) => setTimeout(fn, ms),
+  clearTimer = (id) => clearTimeout(id)
+}) {
+  let phase = "connecting"; // connecting | waiting_admission | active_signing | stopping_awaiting_final | completed | error | aborted
+  let admissionTimer = null;
+  let finalizeTimer = null;
+  let quotaCapTimer = null;
+  let latestText = "";
+  let latestSegments = [];
+  let closed = false;
+
+  const provenance = sourceMode === "loopback" ? "live_loopback" : "live";
+
+  function clearAllTimers() {
+    if (admissionTimer !== null) {
+      clearTimer(admissionTimer);
+      admissionTimer = null;
+    }
+    if (finalizeTimer !== null) {
+      clearTimer(finalizeTimer);
+      finalizeTimer = null;
+    }
+    if (quotaCapTimer !== null) {
+      clearTimer(quotaCapTimer);
+      quotaCapTimer = null;
+    }
+  }
+
+  function shutdown(nextPhase, stageStep, detail, statusVariant = "idle") {
+    if (closed) return;
+    closed = true;
+    phase = nextPhase;
+    clearAllTimers();
+    onStageChange({ phase, step: stageStep, detail, variant: statusVariant, sourceMode });
+    closeTransport();
+  }
+
+  function extractTextAndSegments(msg) {
+    const segs = Array.isArray(msg.segments) ? msg.segments : [];
+    const text =
+      typeof msg.text === "string" && msg.text.trim()
+        ? msg.text.trim()
+        : segs
+            .map((s) => (s && typeof s.text === "string" ? s.text.trim() : ""))
+            .filter(Boolean)
+            .join(" ");
+    return { text, segments: segs };
+  }
+
+  return {
+    getPhase: () => phase,
+    getSourceMode: () => sourceMode,
+    getProvenance: () => provenance,
+    getLatestTranscript: () => ({ text: latestText, segments: latestSegments }),
+
+    onDataChannelOpen() {
+      if (closed) return;
+      phase = "waiting_admission";
+      onStageChange({
+        phase,
+        step: 2,
+        detail: "DataChannel open — waiting in Sign-Speak room for session.admitted...",
+        variant: "working",
+        sourceMode
+      });
+      admissionTimer = setTimer(() => {
+        if (phase === "waiting_admission" && !closed) {
+          const errMsg =
+            "Timed out waiting 20s for Sign-Speak session.admitted (realtime worker busy).";
+          onError({ code: "admission_timeout", message: errMsg, fatal: true });
+          shutdown("error", 2, errMsg, "error");
+        }
+      }, admissionTimeoutMs);
+    },
+
+    onDataChannelMessage(rawPayload) {
+      if (closed) return;
+      let msg;
+      try {
+        msg = typeof rawPayload === "string" ? JSON.parse(rawPayload) : rawPayload;
+      } catch {
+        return;
+      }
+      if (!msg || typeof msg.type !== "string") return;
+
+      if (msg.type === "session.created") {
+        onStageChange({
+          phase,
+          step: 2,
+          detail: "Session created — awaiting Sign-Speak worker admission...",
+          variant: "working",
+          sourceMode
+        });
+        return;
+      }
+
+      if (msg.type === "session.waiting") {
+        const qPos =
+          typeof msg.queue_position === "number" ? ` (Queue #${msg.queue_position})` : "";
+        onStageChange({
+          phase: "waiting_admission",
+          step: 2,
+          detail: `In Sign-Speak waiting room${qPos} — media paused until session.admitted...`,
+          variant: "working",
+          sourceMode
+        });
+        return;
+      }
+
+      if (msg.type === "session.admitted") {
+        if (admissionTimer !== null) {
+          clearTimer(admissionTimer);
+          admissionTimer = null;
+        }
+        phase = "active_signing";
+        onAdmitted();
+        sendJson({ type: "slr.start" });
+        onStageChange({
+          phase,
+          step: 3,
+          detail:
+            sourceMode === "loopback"
+              ? `Admitted · Streaming ${LOOPBACK_DISCLAIMER_LABEL}`
+              : "Admitted · Live Webcam Signing Active (60s cap)",
+          variant: "working",
+          sourceMode
+        });
+        quotaCapTimer = setTimer(() => {
+          if (phase === "active_signing" && !closed) {
+            this.requestStop("Auto-finalizing at 60s cap to protect account quota...");
+          }
+        }, maxActiveDurationMs);
+        return;
+      }
+
+      if (msg.type === "slr.started") {
+        onStageChange({
+          phase: "active_signing",
+          step: 3,
+          detail:
+            sourceMode === "loopback"
+              ? `SLR Active · Decoding CDC Red-Flag Clip (${LOOPBACK_DISCLAIMER_LABEL})`
+              : "SLR Active · Decoding Live Webcam Signing...",
+          variant: "working",
+          sourceMode
+        });
+        return;
+      }
+
+      if (msg.type === "slr.transcript.delta") {
+        const { text, segments } = extractTextAndSegments(msg);
+        latestText = text;
+        latestSegments = segments;
+        onTranscriptUpdate({
+          text,
+          segments,
+          isFinal: false,
+          provenance,
+          confidence: msg.confidence ?? null
+        });
+        onStageChange({
+          phase,
+          step: 3,
+          detail:
+            sourceMode === "loopback"
+              ? `Receiving live deltas (${LOOPBACK_DISCLAIMER_LABEL})`
+              : "Receiving live WebRTC transcript deltas...",
+          variant: "working",
+          sourceMode
+        });
+        return;
+      }
+
+      if (msg.type === "slr.transcript.done") {
+        const { text, segments } = extractTextAndSegments(msg);
+        if (text) latestText = text;
+        if (segments.length > 0) latestSegments = segments;
+
+        onTranscriptUpdate({
+          text: latestText,
+          segments: latestSegments,
+          isFinal: true,
+          provenance,
+          confidence: msg.confidence ?? null
+        });
+
+        const confNote =
+          typeof msg.confidence === "number" ? ` (conf ${msg.confidence.toFixed(2)})` : "";
+        const doneLabel =
+          sourceMode === "loopback"
+            ? `Loopback Utterance Locked${confNote} · Not a live camera`
+            : `Live Utterance Locked${confNote}`;
+        shutdown("completed", 4, doneLabel, "done");
+        return;
+      }
+
+      if (msg.type === "error" || msg.type === "session.expired" || msg.type === "session_expired") {
+        const code = msg.error?.code || msg.code || msg.type;
+        const message =
+          msg.error?.message || msg.message || `Sign-Speak realtime event: ${code}`;
+        const fatal = msg.fatal !== false || msg.type !== "error";
+        onError({ code, message, fatal });
+        if (fatal || phase === "waiting_admission" || phase === "stopping_awaiting_final") {
+          shutdown("error", 4, `WebRTC Error (${code}): ${message}`, "error");
+        }
+      }
+    },
+
+    requestStop(reason = "Finalizing session (sent slr.stop, awaiting final transcript)...") {
+      if (closed) return;
+      if (phase === "active_signing") {
+        phase = "stopping_awaiting_final";
+        if (quotaCapTimer !== null) {
+          clearTimer(quotaCapTimer);
+          quotaCapTimer = null;
+        }
+        try {
+          sendJson({ type: "slr.stop" });
+        } catch {
+          shutdown("aborted", 4, "Connection closed while stopping.", "idle");
+          return;
+        }
+        onStageChange({
+          phase,
+          step: 4,
+          detail: reason,
+          variant: "working",
+          sourceMode
+        });
+        finalizeTimer = setTimer(() => {
+          if (phase === "stopping_awaiting_final" && !closed) {
+            if (latestText) {
+              onTranscriptUpdate({
+                text: latestText,
+                segments: latestSegments,
+                isFinal: true,
+                provenance,
+                confidence: null
+              });
+              shutdown(
+                "completed",
+                4,
+                sourceMode === "loopback"
+                  ? "Loopback Finalized from Interim Delta · Not a live camera"
+                  : "Session Finalized from Interim Delta",
+                "done"
+              );
+            } else {
+              shutdown("aborted", 4, "Session ended (no ASL utterance recognized).", "idle");
+            }
+          }
+        }, finalizeTimeoutMs);
+        return;
+      }
+
+      if (phase === "stopping_awaiting_final") {
+        // Second click while waiting forces immediate close
+        shutdown("aborted", 4, "Session stopped immediately.", "idle");
+        return;
+      }
+
+      // Still connecting or waiting in room (slr.start was never sent)
+      shutdown("aborted", 0, "Session canceled before worker admission.", "idle");
+    },
+
+    forceAbort(label = "Idle · Ready") {
+      if (closed) return;
+      shutdown("aborted", 0, label, "idle");
+    }
+  };
+}
 
 const state = {
   serverConfigured: false,
@@ -23,10 +316,11 @@ const state = {
   webrtcPc: null,
   webrtcDc: null,
   webrtcStream: null,
-  webrtcTimerId: null
+  webrtcController: null,
+  webrtcEndedHandler: null
 };
 
-const el = (id) => document.getElementById(id);
+const el = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
 
 function formatSeconds(sec) {
   const s = Math.max(0, Number(sec) || 0);
@@ -53,12 +347,37 @@ function updateTelemetry({ endpoint, latencyMs, jobId, modeFlag, quotaDetail }) 
 
 function setRecognitionStatus(label, variant = "idle") {
   const pill = el("recognition-state-pill");
+  if (!pill) return;
   pill.textContent = label;
   pill.className = `state-chip state-${variant}`;
 }
 
+function updateWebRtcStageUI({ step = 0, detail = "", variant = "idle" }) {
+  const ids = ["rtc-step-token", "rtc-step-admit", "rtc-step-stream", "rtc-step-final"];
+  ids.forEach((id, idx) => {
+    const node = el(id);
+    if (!node) return;
+    const num = idx + 1;
+    if (step === 0) {
+      node.className = "rtc-pill";
+    } else if (variant === "error" && num === step) {
+      node.className = "rtc-pill rtc-error";
+    } else if (num < step || (num === step && variant === "done")) {
+      node.className = "rtc-pill rtc-done";
+    } else if (num === step) {
+      node.className = "rtc-pill rtc-active";
+    } else {
+      node.className = "rtc-pill";
+    }
+  });
+  if (detail && el("webrtc-detail-text")) {
+    el("webrtc-detail-text").textContent = detail;
+  }
+}
+
 function setPipelineProgress({ visible, headline, elapsedSec, step, jobLabel }) {
   const box = el("pipeline-progress-box");
+  if (!box) return;
   if (!visible) {
     box.classList.add("hidden");
     return;
@@ -79,12 +398,16 @@ function setPipelineProgress({ visible, headline, elapsedSec, step, jobLabel }) 
 function setProvenanceBadge(mode) {
   state.currentProvenance = mode;
   const badge = el("data-provenance-badge");
+  if (!badge) return;
   if (mode === "live") {
     badge.textContent = "VERIFIED LIVE · Sign-Speak IRIS 5";
     badge.className = "data-badge badge-live";
   } else if (mode === "live_cached") {
     badge.textContent = "VERIFIED LIVE (Server Cache · $0 Quota)";
     badge.className = "data-badge badge-live";
+  } else if (mode === "live_loopback") {
+    badge.textContent = `VERIFIED WEBRTC · ${LOOPBACK_DISCLAIMER_LABEL}`;
+    badge.className = "data-badge badge-loopback";
   } else if (mode === "demo") {
     badge.textContent = "DEMO DATA · Offline Fallback";
     badge.className = "data-badge badge-demo";
@@ -166,7 +489,6 @@ function attachArrowNavigation(container, selector) {
 }
 
 function initStaticControls() {
-  // Default to iris.5.gaze for clinical red-flag precision on Sample 1
   const modelSel = el("iris-model-select");
   if (modelSel) {
     modelSel.value = "iris.5.gaze";
@@ -229,7 +551,6 @@ function initStaticControls() {
     quickRow.appendChild(cBtn);
   });
 
-  // Sync active timestamp segment highlight during video playback
   const video = el("patient-video");
   video.addEventListener("timeupdate", () => {
     if (!state.currentSegments.length || video.srcObject) return;
@@ -282,6 +603,8 @@ async function loadSampleVideoPreview(sample) {
   const video = el("patient-video");
   video.srcObject = null;
   video.controls = true;
+  el("video-stage-label").textContent = "Patient ASL Video Feed";
+  el("loopback-notice-banner").classList.add("hidden");
 
   const resolved = await resolvePlayableSampleUrl(sample);
   const fragment = resolved.isLocalTrim
@@ -373,7 +696,13 @@ function renderTriageOutput(text, segments, provenance, resetConfirmation = true
     updatePatientVerificationUI("pending");
   }
 
-  const prefix = provenance === "demo" ? "[DEMO DATA] " : "";
+  let prefix = "";
+  if (provenance === "demo") {
+    prefix = "[DEMO DATA] ";
+  } else if (provenance === "live_loopback") {
+    prefix = `[${LOOPBACK_DISCLAIMER_LABEL}] `;
+  }
+
   el("persistent-caption-text").textContent = state.currentTranscript
     ? `${prefix}${state.currentTranscript}`
     : "No English text returned.";
@@ -397,8 +726,13 @@ function renderTriageOutput(text, segments, provenance, resetConfirmation = true
   if (state.patientVerification === "flagged") {
     // Preserve patient-flagged warning
   } else if (extracted.redFlags.length > 0) {
-    const demoNote = provenance === "demo" ? " (Demo Reference)" : "";
-    alertBox.textContent = `HIGH-PRIORITY TRIAGE RED FLAGS${demoNote}: ${extracted.redFlags.join(
+    const modeNote =
+      provenance === "demo"
+        ? " (Demo Reference)"
+        : provenance === "live_loopback"
+        ? " (Loopback Self-Test · CDC Public Domain)"
+        : "";
+    alertBox.textContent = `HIGH-PRIORITY TRIAGE RED FLAGS${modeNote}: ${extracted.redFlags.join(
       " · "
     )}`;
     alertBox.classList.remove("hidden");
@@ -787,62 +1121,182 @@ async function handleTranslateUploadedFile() {
   }
 }
 
-// 9. Live Webcam WebRTC Streaming
-function stopLiveSession(statusLabel = "Live Session Ended") {
-  if (state.webrtcTimerId) {
-    clearTimeout(state.webrtcTimerId);
-    state.webrtcTimerId = null;
+// 9. Live WebRTC Streaming (Real Camera Beta + Same-Origin Loopback Self-Test)
+function teardownWebRtcTransport(restoreSamplePreview = false) {
+  const video = el("patient-video");
+  if (video && state.webrtcEndedHandler) {
+    video.removeEventListener("ended", state.webrtcEndedHandler);
+    state.webrtcEndedHandler = null;
   }
-  if (state.webrtcDc && state.webrtcDc.readyState === "open") {
+
+  if (state.webrtcDc) {
     try {
-      state.webrtcDc.send(JSON.stringify({ type: "slr.stop" }));
+      state.webrtcDc.close();
     } catch {}
-    state.webrtcDc.close();
+    state.webrtcDc = null;
   }
-  state.webrtcDc = null;
   if (state.webrtcPc) {
-    state.webrtcPc.close();
+    try {
+      state.webrtcPc.close();
+    } catch {}
     state.webrtcPc = null;
   }
   if (state.webrtcStream) {
-    state.webrtcStream.getTracks().forEach((t) => t.stop());
+    state.webrtcStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch {}
+    });
     state.webrtcStream = null;
   }
 
-  const video = el("patient-video");
-  if (video.srcObject) {
+  if (video && video.srcObject) {
     video.srcObject = null;
+    if (restoreSamplePreview) {
+      loadSampleVideoPreview(getSelectedSample());
+    }
+  } else if (restoreSamplePreview && video) {
     loadSampleVideoPreview(getSelectedSample());
   }
 
-  el("stop-webcam-btn").classList.add("hidden");
-  el("start-webcam-btn").disabled = false;
+  if (el("stop-webcam-btn")) el("stop-webcam-btn").classList.add("hidden");
+  if (el("start-webcam-btn")) el("start-webcam-btn").disabled = false;
+  if (el("start-loopback-btn")) el("start-loopback-btn").disabled = false;
+  state.webrtcController = null;
+}
+
+function forceCancelLiveSession(statusLabel = "Idle · Ready", restoreSample = true) {
+  if (state.webrtcController) {
+    state.webrtcController.forceAbort(statusLabel);
+  }
+  teardownWebRtcTransport(restoreSample);
+  updateWebRtcStageUI({
+    step: 0,
+    detail: "WebRTC idle — choose Live Webcam (Beta) or Loopback Self-Test above."
+  });
   setRecognitionStatus(statusLabel, "idle");
 }
 
-async function startLiveWebRtc() {
-  stopLiveSession("Preparing Live Webcam...");
+function requestGracefulStopLiveSession() {
+  if (state.webrtcController) {
+    state.webrtcController.requestStop(
+      "Stopping — sent slr.stop, awaiting final slr.transcript.done..."
+    );
+  } else {
+    forceCancelLiveSession("Live Session Stopped", false);
+  }
+}
+
+async function prepareLoopbackMediaStream(video) {
+  const hasClip = await checkLocalAssetExists(LOOPBACK_CLIP_PATH, "video/");
+  if (!hasClip) {
+    throw new Error(
+      `Missing ${LOOPBACK_CLIP_PATH}. Place the trimmed public-domain CDC Red-Flag MP4 in /public/clips/ first.`
+    );
+  }
+  if (
+    typeof video.captureStream !== "function" &&
+    typeof video.mozCaptureStream !== "function"
+  ) {
+    throw new Error(
+      "This browser does not support HTMLVideoElement.captureStream(). Open SignIntake MD in desktop Chrome or Edge to run the zero-camera Loopback Self-Test."
+    );
+  }
+
+  video.srcObject = null;
+  video.controls = true;
+  video.muted = true;
+  video.loop = false;
+  video.src = new URL(LOOPBACK_CLIP_PATH, window.location.origin).href;
+
+  await new Promise((resolve, reject) => {
+    if (video.readyState >= 2) {
+      resolve();
+      return;
+    }
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+    const onErr = () => {
+      cleanup();
+      reject(new Error(`Failed loading ${LOOPBACK_CLIP_PATH} for captureStream loopback.`));
+    };
+    const cleanup = () => {
+      video.removeEventListener("canplay", onReady);
+      video.removeEventListener("error", onErr);
+    };
+    video.addEventListener("canplay", onReady, { once: true });
+    video.addEventListener("error", onErr, { once: true });
+  });
+
+  await video.play();
+  const stream =
+    typeof video.captureStream === "function"
+      ? video.captureStream(30)
+      : video.mozCaptureStream(30);
+
+  if (!stream || stream.getVideoTracks().length === 0) {
+    throw new Error("captureStream(30) produced 0 video tracks; verify MP4 codec in Chrome/Edge.");
+  }
+  return stream;
+}
+
+async function startRealtimeWebRtcSession(sourceMode = "camera") {
+  forceCancelLiveSession("Preparing WebRTC...", false);
 
   if (!state.serverConfigured) {
     const alertBox = el("clinical-alert-box");
     alertBox.textContent =
-      "Live Webcam WebRTC requires SIGN_SPEAK_API_KEY on the server to mint a 60-second s8k_cs_... session token.";
+      "WebRTC streaming requires SIGN_SPEAK_API_KEY on the server to mint a 60-second s8k_cs_... session token.";
     alertBox.classList.remove("hidden");
     return;
   }
 
+  const isLoopback = sourceMode === "loopback";
   el("start-webcam-btn").disabled = true;
+  el("start-loopback-btn").disabled = true;
   el("stop-webcam-btn").classList.remove("hidden");
+  el("clinical-alert-box").classList.add("hidden");
+
+  const video = el("patient-video");
+  el("loopback-notice-banner").classList.toggle("hidden", !isLoopback);
+  el("video-stage-label").textContent = isLoopback
+    ? LOOPBACK_DISCLAIMER_LABEL
+    : "Live Webcam Feed (Beta · Real Camera)";
+
+  if (isLoopback) {
+    el("sample-attribution-line").innerHTML =
+      `<strong>WebRTC Source:</strong> ${escapeHtml(LOOPBACK_DISCLAIMER_LABEL)} · Streaming same-origin <code>${escapeHtml(
+        LOOPBACK_CLIP_PATH
+      )}</code> (U.S. CDC 17 U.S.C. § 105).`;
+  }
+
+  updateWebRtcStageUI({
+    step: 1,
+    detail: isLoopback
+      ? `Preparing same-origin captureStream(30) (${LOOPBACK_DISCLAIMER_LABEL})...`
+      : "Requesting webcam (640×480 @ 30 fps) & minting 60s s8k_cs_ token...",
+    variant: "working"
+  });
+  setRecognitionStatus(
+    isLoopback ? "Starting Loopback Self-Test..." : "Starting Live Webcam (Beta)...",
+    "working"
+  );
 
   try {
-    const video = el("patient-video");
-    const mediaStream = await navigator.mediaDevices.getUserMedia({
-      audio: false,
-      video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }
-    });
-    video.srcObject = mediaStream;
-    video.muted = true;
-    await video.play();
+    let mediaStream;
+    if (isLoopback) {
+      mediaStream = await prepareLoopbackMediaStream(video);
+    } else {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }
+      });
+      video.srcObject = mediaStream;
+      video.muted = true;
+      await video.play();
+    }
     state.webrtcStream = mediaStream;
 
     const requestedModel = el("iris-model-select").value;
@@ -864,7 +1318,9 @@ async function startLiveWebRtc() {
       endpoint: "POST /v1/realtime/client_secrets -> POST /v1/realtime/calls",
       latencyMs: tokenData.latencyMs,
       jobId: `${ephemeralSecret.slice(0, 11)}... (60s ephemeral)`,
-      modeFlag: `WebRTC ${rtModel} + glimpse interim`
+      modeFlag: isLoopback
+        ? `${LOOPBACK_DISCLAIMER_LABEL} (${rtModel})`
+        : `WebRTC Live Camera Beta (${rtModel})`
     });
 
     const pc = new RTCPeerConnection({
@@ -879,29 +1335,60 @@ async function startLiveWebRtc() {
     const dc = pc.createDataChannel("sign-speak-events");
     state.webrtcDc = dc;
 
-    dc.onopen = () => {
-      setRecognitionStatus("Live WebRTC Signing Active (60s cap)", "working");
-      dc.send(JSON.stringify({ type: "slr.start" }));
-    };
-
-    dc.onmessage = (evt) => {
-      try {
-        const msg = JSON.parse(evt.data);
-        if (msg.type === "slr.transcript.delta") {
-          el("persistent-caption-text").textContent = msg.text || "Signing detected...";
-          if (Array.isArray(msg.segments)) {
-            renderTriageOutput(msg.text || "", msg.segments, "live");
-          }
-        } else if (msg.type === "slr.transcript.done") {
-          renderTriageOutput(msg.text || "", msg.segments || [], "live");
-          setRecognitionStatus(
-            `Live Utterance Locked${
-              msg.confidence ? ` (conf ${Number(msg.confidence).toFixed(2)})` : ""
-            }`,
-            "done"
-          );
+    const controller = createRealtimeProtocolController({
+      sourceMode,
+      sendJson: (obj) => {
+        if (dc.readyState === "open") {
+          dc.send(JSON.stringify(obj));
         }
-      } catch {}
+      },
+      closeTransport: () => {
+        teardownWebRtcTransport(!isLoopback);
+      },
+      onStageChange: ({ step, detail, variant }) => {
+        updateWebRtcStageUI({ step, detail, variant });
+        setRecognitionStatus(detail, variant === "error" ? "error" : variant);
+      },
+      onAdmitted: () => {
+        if (isLoopback) {
+          // Restart the 28s CDC Red-Flag clip from 0.0s right as worker admission completes
+          try {
+            video.currentTime = 0;
+            video.play().catch(() => {});
+          } catch {}
+          state.webrtcEndedHandler = () => {
+            if (state.webrtcController) {
+              state.webrtcController.requestStop(
+                "28s CDC Loopback Clip Finished — awaiting final slr.transcript.done..."
+              );
+            }
+          };
+          video.addEventListener("ended", state.webrtcEndedHandler, { once: true });
+        }
+      },
+      onTranscriptUpdate: ({ text, segments, isFinal, provenance }) => {
+        const tag = isLoopback ? `[${LOOPBACK_DISCLAIMER_LABEL}] ` : "";
+        el("persistent-caption-text").textContent = text
+          ? `${tag}${text}`
+          : "Signing activity detected — decoding...";
+        if (isFinal || text || segments.length > 0) {
+          renderTriageOutput(text, segments, provenance, isFinal);
+        }
+      },
+      onError: ({ code, message }) => {
+        const alertBox = el("clinical-alert-box");
+        alertBox.textContent = `WebRTC session error (${code}): ${message}`;
+        alertBox.classList.remove("hidden");
+      }
+    });
+    state.webrtcController = controller;
+
+    dc.onopen = () => controller.onDataChannelOpen();
+    dc.onmessage = (evt) => controller.onDataChannelMessage(evt.data);
+    dc.onerror = () => {
+      const alertBox = el("clinical-alert-box");
+      alertBox.textContent = "WebRTC DataChannel transport error.";
+      alertBox.classList.remove("hidden");
     };
 
     const offer = await pc.createOffer();
@@ -941,17 +1428,22 @@ async function startLiveWebRtc() {
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
 
     updateTelemetry({
-      endpoint: "POST /v1/realtime/calls (WebRTC Connected)",
-      latencyMs: Date.now() - sdpStarted
+      endpoint: "POST /v1/realtime/calls (WebRTC Connected · Awaiting Admission)",
+      latencyMs: Date.now() - sdpStarted,
+      modeFlag: isLoopback
+        ? LOOPBACK_DISCLAIMER_LABEL
+        : `WebRTC Live Camera Beta (${rtModel})`
     });
-
-    state.webrtcTimerId = setTimeout(() => {
-      stopLiveSession("Auto-paused at 60s to protect quota");
-    }, 60_000);
   } catch (err) {
-    stopLiveSession("WebRTC Connection Failed");
+    teardownWebRtcTransport(!isLoopback);
+    updateWebRtcStageUI({
+      step: 1,
+      detail: `WebRTC failed: ${err.message}`,
+      variant: "error"
+    });
+    setRecognitionStatus("WebRTC Connection Failed", "error");
     const alertBox = el("clinical-alert-box");
-    alertBox.textContent = `Live WebRTC error: ${err.message}`;
+    alertBox.textContent = `WebRTC error: ${err.message}`;
     alertBox.classList.remove("hidden");
   }
 }
@@ -1023,8 +1515,6 @@ async function submitNurseAvatarPrompt(
 
   captionEl.textContent = `Nurse Follow-Up: "${cleanText}"`;
 
-  // Check if a matching static pre-rendered Sign-Speak SLG MP4 exists in /public/avatars/
-  // (Only used for default-female quick-prompt clicks when forceLive is false)
   const matchedPreset =
     presetPrompt ||
     NURSE_QUICK_PROMPTS.find((p) => p.text.toLowerCase() === cleanText.toLowerCase()) ||
@@ -1150,9 +1640,13 @@ function handleDownloadVtt() {
 
 async function handleCopySummary() {
   const extracted = extractStructuredTriage(state.currentTranscript, state.selectedPainLevel);
+  const provenanceLine =
+    state.currentProvenance === "live_loopback"
+      ? `LIVE_WEBRTC (${LOOPBACK_DISCLAIMER_LABEL})`
+      : state.currentProvenance.toUpperCase();
   const summaryLines = [
     `SIGNINTAKE MD — FIRST-10-MINUTE ASL TRIAGE INTAKE`,
-    `Data Provenance: ${state.currentProvenance.toUpperCase()}`,
+    `Data Provenance: ${provenanceLine}`,
     `Patient Read-Back Verification: ${state.patientVerification.toUpperCase()}`,
     `Timestamp: ${new Date().toISOString()}`,
     `Red Flags: ${extracted.redFlags.length ? extracted.redFlags.join(" | ") : "None detected"}`,
@@ -1181,7 +1675,7 @@ function setupTabs() {
   ];
 
   const activateTab = (targetBtnId) => {
-    stopLiveSession("Idle · Ready");
+    forceCancelLiveSession("Idle · Ready", true);
     tabs.forEach((t) => {
       const active = t.btn === targetBtnId;
       const b = el(t.btn);
@@ -1245,6 +1739,8 @@ function bindEvents() {
       const video = el("patient-video");
       video.srcObject = null;
       video.src = URL.createObjectURL(file);
+      el("video-stage-label").textContent = "Uploaded ASL Clip Preview";
+      el("loopback-notice-banner").classList.add("hidden");
       el("sample-attribution-line").textContent = `Local uploaded clip: ${file.name} (${(
         file.size /
         (1024 * 1024)
@@ -1253,8 +1749,13 @@ function bindEvents() {
   });
 
   el("run-upload-btn").addEventListener("click", handleTranslateUploadedFile);
-  el("start-webcam-btn").addEventListener("click", startLiveWebRtc);
-  el("stop-webcam-btn").addEventListener("click", () => stopLiveSession("Live Session Stopped"));
+  el("start-webcam-btn").addEventListener("click", () =>
+    startRealtimeWebRtcSession("camera")
+  );
+  el("start-loopback-btn").addEventListener("click", () =>
+    startRealtimeWebRtcSession("loopback")
+  );
+  el("stop-webcam-btn").addEventListener("click", requestGracefulStopLiveSession);
 
   el("speak-transcript-btn").addEventListener("click", handleSpeakTranscript);
   el("download-vtt-btn").addEventListener("click", handleDownloadVtt);
@@ -1266,8 +1767,10 @@ function bindEvents() {
   });
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-  initStaticControls();
-  bindEvents();
-  checkServerHealth();
-});
+if (typeof document !== "undefined") {
+  document.addEventListener("DOMContentLoaded", () => {
+    initStaticControls();
+    bindEvents();
+    checkServerHealth();
+  });
+}

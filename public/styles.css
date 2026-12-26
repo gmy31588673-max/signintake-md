@@ -1,4 +1,4 @@
-/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.3 Final Release) */
+/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4 Release) */
 
 :root {
   --bg-page: #f3f6f9;
@@ -496,6 +496,108 @@ input[type="text"] {
   font-weight: 600;
 }
 
+/* v1.4 Live WebRTC Dual-Entry & Handshake Strip */
+.live-mode-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.live-mode-card {
+  background: var(--bg-surface);
+  border: 1.5px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.live-mode-loopback {
+  border-color: var(--amber-demo-border);
+  background: #fffcf5;
+}
+
+.live-mode-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.92rem;
+}
+
+.webrtc-handshake-bar {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-color);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.webrtc-stage-pills {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+}
+
+.rtc-pill {
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-align: center;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  border: 1px solid var(--border-color);
+}
+
+.rtc-pill.rtc-active {
+  background: #e0f0ff;
+  color: #004a94;
+  border-color: #7ab5ef;
+}
+
+.rtc-pill.rtc-done {
+  background: var(--green-ok-bg);
+  color: var(--green-ok-ink);
+  border-color: var(--green-ok-border);
+}
+
+.rtc-pill.rtc-error {
+  background: var(--red-alert-bg);
+  color: var(--red-alert-ink);
+  border-color: var(--red-alert-border);
+}
+
+.webrtc-status-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.webrtc-detail-text {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.loopback-notice-banner {
+  background: var(--amber-demo-bg);
+  color: var(--amber-demo-ink);
+  border: 1.5px solid var(--amber-demo-border);
+  border-radius: 6px;
+  padding: 7px 12px;
+  font-size: 0.88rem;
+  font-weight: 800;
+  letter-spacing: 0.01em;
+}
+
 /* Buttons */
 .action-row {
   display: flex;
@@ -695,6 +797,11 @@ input[type="text"] {
   color: var(--green-ok-ink);
 }
 
+.state-error {
+  background: var(--red-alert-bg);
+  color: var(--red-alert-ink);
+}
+
 .video-frame-wrap {
   width: 100%;
   aspect-ratio: 16 / 9;
@@ -874,7 +981,8 @@ input[type="text"] {
   border-color: var(--green-ok-border);
 }
 
-.badge-demo {
+.badge-demo,
+.badge-loopback {
   background: var(--amber-demo-bg);
   color: var(--amber-demo-ink);
   border-color: var(--amber-demo-border);
@@ -1068,18 +1176,23 @@ input[type="text"] {
 /* Responsive Tablet & Mobile */
 @media (max-width: 1080px) {
   .workstation-grid,
-  .compare-columns {
+  .compare-columns,
+  .live-mode-split {
     grid-template-columns: 1fr;
   }
   .diag-grid {
     grid-template-columns: 1fr 1fr;
+  }
+  .webrtc-stage-pills {
+    grid-template-columns: repeat(2, 1fr);
   }
 }
 
 @media (max-width: 640px) {
   .diag-grid,
   .triage-dl,
-  .input-tabs {
+  .input-tabs,
+  .webrtc-stage-pills {
     grid-template-columns: 1fr;
   }
   .pain-grid {
