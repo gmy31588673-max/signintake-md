@@ -1,48 +1,95 @@
-// Deterministic, Zero-Hallucination Clinical Intake Field Extractor (v1.3 Final Release)
+// Deterministic, Zero-Hallucination Clinical Intake Field Extractor (v1.4 Release)
 //
-// Upgrades in v1.3:
-// 1. Full CDC Emergency Quartet Red-Flag coverage:
-//    - Respiratory distress (difficulty/trouble breathing, shortness of breath)
-//    - Thoracic pain/pressure (chest pain, chest pressure, persistent pain in the chest)
-//    - Neurological altered mental status (new confusion, confused, inability to wake, hard to wake)
-//    - Cyanosis / Hypoxia sign (bluish lips or face, blue lips, pale/gray lips)
-// 2. Clause-bounded Negation Detection ("no difficulty breathing", "not confused", "without bluish lips")
-//    so negated red-flag signs NEVER trigger false alarms.
-// 3. Deduplication so "persistent pain in the chest" does not double-trigger generic "persistent pain".
+// Upgrades in v1.4 (Grounded in Clinical ASL & Emergency Triage YouTube Research):
+// 1. P0 High-Acuity Emergency Red Flags:
+//    - CDC Red-Flag Quartet + qo9CbXNvNRw variants ("on-going pain", "difficulty thinking",
+//      "staying awake", "lips or face look blue")
+//    - Stroke / FAST acute neurological deficits (face drooping, arm weakness, slurred speech, numbness)
+//    - Seizure, Syncope / Unconsciousness, and Concussion / Head Trauma
+//    - Airway Swelling / Anaphylaxis ("throat swelling/closing", "swollen tongue/lips", "cannot swallow")
+//    - Severe / Uncontrolled / Internal Bleeding ("heavy bleeding", "vomiting/coughing up blood")
+// 2. P1 Standard Urgent-Care Chief Complaints (Extracted without false Red-Flag alarms):
+//    - Fixes v1.3 gap where nausea/vomiting only matched body location: full GI cluster
+//      (nausea, vomiting, diarrhea, stomach ache, abdominal pain)
+//    - Headache/migraine, ENT/upper-respiratory (sore throat, loss of taste/smell, congestion, runny nose),
+//      constitutional (muscle/body aches, fatigue/very tired, weakness), orthopedic (fracture/broken bone, sprain)
+// 3. P2 High-Risk Clinical Context & Past Medical History:
+//    - Pregnancy, Diabetes, Hypertension / High Blood Pressure, Heart Disease, Asthma
+// 4. Upgraded Negation Guardrail:
+//    - Clause-bounded coordinated list negation ("no fever, chest pain, shortness of breath, or vomiting")
+//      with affirmative predicate reset detection ("no fever, but patient has chest pain")
+//    - Post-position ASL topic-comment & clinical charting negation ("chest pain: none", "fever is gone",
+//      "vomiting resolved", "allergies: none")
 
-const NEGATION_PREFIX_REGEX =
-  /\b(?:no|not|never|without|denies|denied|free of|rule out|don'?t have|do not have|doesn'?t have|neither|nor)\s+(?:[a-z]+\s+){0,4}$/i;
+const CLAUSE_CONTRAST_BREAK_REGEX =
+  /(?:[.;!?\n]|\b(?:but|however|although|though|except|yet|whereas)\b)/gi;
 
-function isNegatedInContext(fullText, matchIndex) {
-  const start = Math.max(0, matchIndex - 48);
-  const precedingWindow = fullText.slice(start, matchIndex);
-  const lastSentenceBreak = Math.max(
-    precedingWindow.lastIndexOf("."),
-    precedingWindow.lastIndexOf(";"),
-    precedingWindow.lastIndexOf("!"),
-    precedingWindow.lastIndexOf("?"),
-    precedingWindow.lastIndexOf(" but ")
-  );
-  const clausePrefix =
-    lastSentenceBreak >= 0 ? precedingWindow.slice(lastSentenceBreak + 1) : precedingWindow;
-  return NEGATION_PREFIX_REGEX.test(clausePrefix);
+const NEGATION_CUE_REGEX =
+  /\b(?:no\s+longer|negative\s+for|free\s+of|ruled?\s+out|(?:don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|haven'?t|have\s+not|hasn'?t|has\s+not)\s*(?:have|had|feel|felt|experience|experienced|report|reported)?|no|not|never|without|denies|denied|denying|neither|stopped)\b/gi;
+
+const AFFIRMATIVE_RESET_REGEX =
+  /\b(?:now\s+(?:has|have|feels?|experiencing)|still\s+(?:has|have|feels?)|also\s+(?:has|have|feels?)|reports?|reporting|complains?\s+of|complaining\s+of|presents?\s+with|presenting\s+with|developed|started\s+having|(?:i|he|she|they|we|patient)\s+(?:have|has|had|feel|feels|felt|am|is|are|got|experience|experiences|experienced|experiencing))\b/i;
+
+const POST_NEGATION_REGEX =
+  /^(?:\s*(?::|-|—|–|is|are|was|were|has|have|now)?\s*(?:none|not\s+present|absent|negative|gone|all\s+gone|resolved|subsided|ruled\s+out|stopped|cleared)\b)/i;
+
+export function isNegatedInContext(fullText, matchIndex, matchLength = 0) {
+  // 1. Check post-position negation (ASL topic-comment order e.g. "Chest pain: none", "Fever is gone")
+  if (matchLength > 0) {
+    const rawSuffix = fullText.slice(
+      matchIndex + matchLength,
+      Math.min(fullText.length, matchIndex + matchLength + 36)
+    );
+    if (POST_NEGATION_REGEX.test(rawSuffix)) {
+      return true;
+    }
+  }
+
+  // 2. Check clause-bounded prefix & coordinated list negation
+  const windowStart = Math.max(0, matchIndex - 160);
+  const precedingWindow = fullText.slice(windowStart, matchIndex);
+
+  let clauseStartIdx = 0;
+  for (const brk of precedingWindow.matchAll(CLAUSE_CONTRAST_BREAK_REGEX)) {
+    clauseStartIdx = (brk.index ?? 0) + brk[0].length;
+  }
+  const clausePrefix = precedingWindow.slice(clauseStartIdx);
+
+  const negMatches = [...clausePrefix.matchAll(NEGATION_CUE_REGEX)];
+  if (negMatches.length === 0) {
+    return false;
+  }
+
+  const lastNeg = negMatches[negMatches.length - 1];
+  const between = clausePrefix.slice((lastNeg.index ?? 0) + lastNeg[0].length);
+
+  if (between.length > 125) {
+    return false;
+  }
+  if (AFFIRMATIVE_RESET_REGEX.test(between)) {
+    return false;
+  }
+
+  return true;
 }
 
 const BODY_LOCATION_PATTERNS = [
-  { label: "Chest / Thoracic", regex: /\b(chest|rib|ribs|breastbone|sternum|lungs?)\b/gi },
-  { label: "Lips / Face (Perioral)", regex: /\b(lips?|face|facial|jaw)\b/gi },
-  { label: "Head / Neurological", regex: /\b(head|headache|forehead|temple)\b/gi },
-  { label: "Eyes / Nose / Mouth / Throat", regex: /\b(eyes?|ears?|nose|mouth|sinus|throat|neck|swallow)\b/gi },
-  { label: "Abdomen / Stomach", regex: /\b(stomach|abdomen|abdominal|belly|nausea|vomiting)\b/gi },
-  { label: "Back / Spine", regex: /\b(back|spine|lumbar|shoulder|shoulders)\b/gi },
-  { label: "Upper Extremity (Arm / Hand)", regex: /\b(arms?|wrist|wrists|hands?|fingers?|elbow)\b/gi },
+  { label: "Chest / Thoracic", regex: /\b(chest|rib|ribs|breastbone|sternum|lungs?|heart)\b/gi },
+  { label: "Lips / Face (Perioral)", regex: /\b(lips?|face|facial|jaw|tongue)\b/gi },
+  { label: "Head / Neurological", regex: /\b(head|headaches?|migraines?|forehead|temple|brain|skull)\b/gi },
+  { label: "Eyes / Ears / Nose / Throat", regex: /\b(eyes?|ears?|nose|nasal|mouth|sinus|throat|neck|airway)\b/gi },
+  { label: "Abdomen / Stomach", regex: /\b(stomach|stomachaches?|abdomen|abdominal|belly|bowel)\b/gi },
+  { label: "Back / Spine", regex: /\b(back|spine|lumbar|shoulders?)\b/gi },
+  { label: "Upper Extremity (Arm / Hand)", regex: /\b(arms?|wrists?|hands?|fingers?|elbows?)\b/gi },
   { label: "Lower Extremity (Leg / Foot)", regex: /\b(legs?|knees?|ankles?|foot|feet|toes?)\b/gi },
-  { label: "Skin / Surface", regex: /\b(skin|rash|cut|wound|burn|burns|bleeding)\b/gi }
+  { label: "Skin / Surface", regex: /\b(skin|rash|cut|wound|burns?|laceration|stitches)\b/gi }
 ];
 
 const SYMPTOM_AND_CLINICAL_PATTERNS = [
+  // ================= P0: HIGH-ACUITY EMERGENCY RED FLAGS =================
   {
     id: "dyspnea",
+    tier: "P0",
     label: "Respiratory Distress / Dyspnea",
     regex:
       /\b(difficulty breathing|trouble breathing|short(?:ness)? of breath|can'?t breathe|cannot breathe|hard to breathe|struggling to breathe|gasping)\b/gi,
@@ -50,72 +97,188 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
   },
   {
     id: "chest_pain",
+    tier: "P0",
     label: "Chest Pain / Thoracic Pressure",
     regex:
-      /\b(chest (?:feels )?(?:tight|tightness|pain|pressure|squeezing|hurts)|(?:persistent )?(?:pain|pressure) (?:or (?:pain|pressure) )?in (?:the |my )?chest)\b/gi,
+      /\b(chest (?:feels )?(?:tight|tightness|pain|pressure|squeezing|hurts|burning)|(?:(?:persistent|on-?going|ongoing|constant|crushing)\s+)?(?:pain|pressure|tightness)(?:\s+or\s+(?:pain|pressure|tightness))?\s+in\s+(?:the\s+|my\s+)?chest)\b/gi,
     redFlag: true
   },
   {
     id: "confusion",
+    tier: "P0",
     label: "Altered Mental Status / Confusion",
     regex:
-      /\b(new confusion|confused|confusion|inability to wake|unable to wake|hard to wake(?: up)?|can'?t wake up|unresponsive)\b/gi,
+      /\b(new confusion|confused|confusion|difficulty thinking|trouble thinking|inability to wake|unable to wake|hard (?:time )?waking up|hard to wake(?: up)?|(?:hard time |trouble |difficulty |unable to )staying awake|staying awake|can'?t stay awake|can'?t wake up|unresponsive)\b/gi,
     redFlag: true
   },
   {
     id: "cyanosis",
+    tier: "P0",
     label: "Cyanosis (Bluish Lips or Face)",
     regex:
-      /\b((?:bluish|blue|grayish|pale or blue)\s+(?:lips?|face)(?:\s+or\s+(?:face|lips?))?)\b/gi,
+      /\b((?:bluish|blue|grayish|pale or blue)\s+(?:lips?|face)(?:\s+or\s+(?:face|lips?))?|(?:lips?|face)(?:\s+or\s+(?:face|lips?))?\s+(?:look(?:s|ing)?|turn(?:ed|ing)?|are|is)\s+(?:blue|bluish|gray|grayish))\b/gi,
     redFlag: true
   },
   {
-    id: "covid_isolation",
-    label: "COVID-19 / Infectious Home Isolation",
-    regex: /\b(covid-?19|coronavirus|separate from everyone else|choose one room|isolate|quarantine)\b/gi,
-    redFlag: false
+    id: "stroke_fast",
+    tier: "P0",
+    label: "Stroke / Acute Neuro Deficit (FAST)",
+    regex:
+      /\b(stroke|face drooping|facial droop(?:ing)?|arm weakness|slurred speech|trouble speaking|paralyzed|paralysis|(?:sudden\s+)?numb(?:ness)?|weakness on one side|one side of (?:my|the) (?:body|face))\b/gi,
+    redFlag: true
+  },
+  {
+    id: "neuro_syncope_trauma",
+    tier: "P0",
+    label: "Seizure / Syncope / Head Trauma",
+    regex:
+      /\b(seizures?|convulsions?|passed out|pass(?:ing)? out|blacked out|fainted|unconscious|lost consciousness|concussion|head injury|hit (?:my|the|his|her) head)\b/gi,
+    redFlag: true
+  },
+  {
+    id: "airway_anaphylaxis",
+    tier: "P0",
+    label: "Airway Swelling / Anaphylaxis Risk",
+    regex:
+      /\b(anaphylaxis|severe allergic reaction|throat (?:is )?(?:swelling|swollen|closing|tight|burns)|swollen (?:tongue|lips?|throat|airway)|(?:can'?t|cannot|difficulty|trouble|hard to) swallow(?:ing)?)\b/gi,
+    redFlag: true
+  },
+  {
+    id: "severe_bleeding",
+    tier: "P0",
+    label: "Severe / Internal Bleeding",
+    regex:
+      /\b(heavy bleeding|uncontrolled bleeding|bleeding heavily|won'?t stop bleeding|(?:vomiting|throwing up|coughing up) blood|blood in (?:stool|vomit))\b/gi,
+    redFlag: true
+  },
+  {
+    id: "dizziness",
+    tier: "P0",
+    label: "Dizziness / Presyncope Risk",
+    regex: /\b(dizzy|dizziness|faint|lightheaded(?:ness)?|vertigo|room is spinning)\b/gi,
+    redFlag: true
   },
   {
     id: "hazmat",
+    tier: "P0",
     label: "Radiation / Hazmat Emergency Exposure",
-    regex: /\b(radiation emergency|chemical smoke|hazmat)\b/gi,
+    regex: /\b(radiation emergency|chemical (?:smoke|burn|exposure)|hazmat)\b/gi,
     redFlag: true
   },
   {
+    id: "generic_severe_pain",
+    tier: "P0",
+    label: "Severe / Persistent Pain",
+    regex:
+      /\b(severe pain|excruciating pain|unbearable pain|sharp pain|persistent pain|on-?going pain)(?!\s+(?:or\s+(?:pain|pressure|tightness)\s+)?in\s+(?:the\s+|my\s+)?chest)\b/gi,
+    redFlag: true
+  },
+
+  // ================= P1: STANDARD URGENT-CARE CHIEF COMPLAINTS =================
+  {
+    id: "gi_symptoms",
+    tier: "P1",
+    label: "GI Symptoms (Nausea / Vomiting / Diarrhea / Abdominal Pain)",
+    regex:
+      /\b(nausea|nauseous|(?:(?<!blood in )vomit(?:ing|ed)?)(?!\s+blood)|(?:throw(?:ing)? up|threw up)(?!\s+blood)|diarrhea|stomach\s*aches?|abdominal pain|belly pain|stomach cramps?)\b/gi,
+    redFlag: false
+  },
+  {
     id: "fever",
+    tier: "P1",
     label: "Fever / Chills",
-    regex: /\b(high fever|fever|chills)\b/gi,
+    regex: /\b(high fever|fever|febrile|chills)\b/gi,
     redFlag: false
   },
   {
     id: "cough",
+    tier: "P1",
     label: "Cough",
-    regex: /\b(dry cough|cough|coughing)\b/gi,
+    regex: /\b(dry cough|(?<!coughing up )cough(?:ing)?(?!\s+up\s+blood))\b/gi,
     redFlag: false
   },
   {
-    id: "dizziness",
-    label: "Dizziness / Syncope Risk",
-    regex: /\b(dizzy|dizziness|faint|lightheaded)\b/gi,
-    redFlag: true
+    id: "headache",
+    tier: "P1",
+    label: "Headache / Migraine",
+    regex: /\b(headaches?|migraines?)\b/gi,
+    redFlag: false
   },
   {
-    id: "throat_burn",
-    label: "Acute Throat / Airway Burn",
-    regex: /\b(throat burns)\b/gi,
-    redFlag: true
+    id: "ent_upper_resp",
+    tier: "P1",
+    label: "ENT / Upper Respiratory (Sore Throat / Congestion / Anosmia)",
+    regex:
+      /\b(sore throat|loss of (?:taste|smell)(?:\s+or\s+(?:smell|taste))?|can'?t (?:taste|smell)|nasal congestion|congestion|runny nose|stuffy nose|ear\s*aches?|tooth\s*aches?)\b/gi,
+    redFlag: false
+  },
+  {
+    id: "constitutional_aches",
+    tier: "P1",
+    label: "Body Aches / Fatigue / Weakness",
+    regex:
+      /\b((?:muscle|body) aches?|feeling (?:very )?tired|very tired|extreme fatigue|fatigue|exhausted|feeling weak|general weakness)\b/gi,
+    redFlag: false
+  },
+  {
+    id: "msk_injury",
+    tier: "P1",
+    label: "Musculoskeletal Injury (Fracture / Sprain)",
+    regex:
+      /\b(broken (?:bone|arm|leg|wrist|ankle|rib|finger|foot|collarbone)|fracture(?:d)?|sprain(?:ed)?|twisted (?:ankle|knee|wrist))\b/gi,
+    redFlag: false
   },
   {
     id: "wound",
-    label: "Open Wound / Bleeding",
-    regex: /\b(open (?:skin )?cut|wound|bleeding|laceration)\b/gi,
+    tier: "P1",
+    label: "Open Wound / Minor Bleeding / Rash",
+    regex:
+      /\b(open (?:skin )?cut|laceration|wound|stitches|skin rash|rash|(?<!heavy\s)(?<!uncontrolled\s)(?<!stop\s)bleeding(?!\s+heavily))\b/gi,
     redFlag: false
   },
   {
-    id: "generic_severe_pain",
-    label: "Severe / Persistent Pain",
-    regex: /\b(severe pain|sharp pain|persistent pain)(?!\s+(?:or\s+pressure\s+)?in\s+(?:the\s+|my\s+)?chest)\b/gi,
-    redFlag: true
+    id: "covid_isolation",
+    tier: "P1",
+    label: "COVID-19 / Infectious Home Isolation",
+    regex: /\b(covid-?19|coronavirus|separate from everyone else|choose one room|isolate|quarantine)\b/gi,
+    redFlag: false
+  },
+
+  // ================= P2: HIGH-RISK CLINICAL CONTEXT & HISTORY =================
+  {
+    id: "pregnancy_context",
+    tier: "P2",
+    label: "Pregnancy Status",
+    regex: /\b(pregnant|pregnancy)\b/gi,
+    redFlag: false
+  },
+  {
+    id: "diabetes_context",
+    tier: "P2",
+    label: "History of Diabetes",
+    regex: /\b(diabetes|diabetic)\b/gi,
+    redFlag: false
+  },
+  {
+    id: "hypertension_context",
+    tier: "P2",
+    label: "Hypertension / High Blood Pressure",
+    regex: /\b(high blood pressure|hypertension)\b/gi,
+    redFlag: false
+  },
+  {
+    id: "cardiac_context",
+    tier: "P2",
+    label: "Cardiac History",
+    regex: /\b(heart (?:disease|problems?|conditions?|failure))\b/gi,
+    redFlag: false
+  },
+  {
+    id: "pulmonary_context",
+    tier: "P2",
+    label: "Asthma / Chronic Pulmonary History",
+    regex: /\b(asthma|copd|lung (?:disease|problems?|conditions?))\b/gi,
+    redFlag: false
   }
 ];
 
@@ -138,12 +301,14 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
       },
       durationOnset: { extracted: false, value: "Not yet available" },
       allergies: { extracted: false, value: "Not yet available" },
+      clinicalContext: [],
       negatedFindings: [],
       redFlags: []
     };
   }
 
   const activeFindings = [];
+  const clinicalContext = [];
   const negatedFindings = [];
   const redFlags = [];
 
@@ -151,31 +316,49 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
     const matches = [...clean.matchAll(item.regex)];
     if (matches.length === 0) continue;
 
-    const first = matches[0];
-    const phrase = first[0];
-    const negated = isNegatedInContext(clean, first.index ?? 0);
+    const positiveMatch = matches.find(
+      (m) => !isNegatedInContext(clean, m.index ?? 0, m[0].length)
+    );
 
-    if (negated) {
+    if (!positiveMatch) {
+      const first = matches[0];
+      const phrase = first[0];
+      const snippetStart = Math.max(0, (first.index ?? 0) - 14);
+      const snippetEnd = Math.min(clean.length, (first.index ?? 0) + phrase.length + 12);
       negatedFindings.push(
         `Denies / No ${item.label.toLowerCase()} ("...${clean
-          .slice(Math.max(0, (first.index ?? 0) - 12), (first.index ?? 0) + phrase.length)
+          .slice(snippetStart, snippetEnd)
           .trim()}")`
       );
     } else {
-      activeFindings.push(`${item.label} ("${phrase}")`);
+      const phrase = positiveMatch[0];
+      const formatted = `${item.label} ("${phrase}")`;
+      if (item.tier === "P2") {
+        clinicalContext.push(formatted);
+      } else {
+        activeFindings.push(formatted);
+      }
       if (item.redFlag) {
-        redFlags.push(`${item.label} ("${phrase}")`);
+        redFlags.push(formatted);
       }
     }
   }
 
   let chiefComplaint;
+  const contextSuffix =
+    clinicalContext.length > 0 ? ` | High-risk context: ${clinicalContext.join("; ")}` : "";
+  const negSuffix =
+    negatedFindings.length > 0 ? ` | Pertinent negatives: ${negatedFindings.join("; ")}` : "";
+
   if (activeFindings.length > 0) {
-    const negSuffix =
-      negatedFindings.length > 0 ? ` | Pertinent negatives: ${negatedFindings.join("; ")}` : "";
     chiefComplaint = {
       extracted: true,
-      value: `${activeFindings.join("; ")}${negSuffix}`
+      value: `${activeFindings.join("; ")}${contextSuffix}${negSuffix}`
+    };
+  } else if (clinicalContext.length > 0) {
+    chiefComplaint = {
+      extracted: true,
+      value: `High-risk context noted: ${clinicalContext.join("; ")}${negSuffix}`
     };
   } else if (negatedFindings.length > 0) {
     chiefComplaint = {
@@ -193,8 +376,11 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
   const matchedLocations = [];
   for (const loc of BODY_LOCATION_PATTERNS) {
     const matches = [...clean.matchAll(loc.regex)];
-    if (matches.length > 0) {
-      matchedLocations.push(`${loc.label} ("${matches[0][0]}")`);
+    const positiveLoc = matches.find(
+      (m) => !isNegatedInContext(clean, m.index ?? 0, m[0].length)
+    );
+    if (positiveLoc) {
+      matchedLocations.push(`${loc.label} ("${positiveLoc[0]}")`);
     }
   }
   const bodyLocation =
@@ -220,14 +406,14 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
     value: "Not stated in signing — use Prompt #3 (Meds & Drug Allergies) below"
   };
   const nkdaMatch = clean.match(
-    /\b(no known (?:drug |medication )?allergies|no allergies|not allergic to anything)\b/i
+    /\b(no known (?:drug |medication )?allergies|no (?:drug |medication )?allergies|not allergic to anything|(?:drug |medication )?allergies\s*(?::|-|—|are)?\s*(?:none|negative))\b/i
   );
   const allergyMatch = clean.match(
-    /\b(?<!not\s)(?:allergic to|allergy to)\s+([a-z0-9 ,/-]+?)(?:[.!?;]|$)/i
+    /\b(?<!not\s)(?<!no\s)(?:allergic to|allergy to)\s+([a-z0-9 ,/-]+?)(?:[.!?;]|$)/i
   );
   if (nkdaMatch) {
     allergies = { extracted: true, value: `None reported ("${nkdaMatch[0]}")` };
-  } else if (allergyMatch) {
+  } else if (allergyMatch && !/\b(?:nothing|anything|none)\b/i.test(allergyMatch[1])) {
     const substance = allergyMatch[1].trim();
     allergies = {
       extracted: true,
@@ -267,6 +453,7 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
     painSeverity,
     durationOnset,
     allergies,
+    clinicalContext,
     negatedFindings,
     redFlags
   };

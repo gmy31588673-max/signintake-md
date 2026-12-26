@@ -193,27 +193,65 @@
         </div>
       </div>
 
-      <!-- Tab Pane 3: Live WebRTC Camera -->
+      <!-- Tab Pane 3: Live WebRTC Camera (Beta) + Zero-Camera Loopback Self-Test -->
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Streams <strong>640×480 @ 30 fps</strong> from a real webcam over WebRTC (<code>POST /v1/realtime/calls</code>)
-            using a 60-second single-use <code>s8k_cs_...</code> token minted by <code>/api/realtime-token</code>.
-            Auto-stops at 60s to protect account quota.
+            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, connects WebRTC (<code>POST /v1/realtime/calls</code>), waits for <code>session.admitted</code> before sending <code>slr.start</code>, and awaits <code>slr.transcript.done</code> after <code>slr.stop</code>.
           </p>
-          <div class="action-row">
-            <button type="button" id="start-webcam-btn" class="btn btn-primary">
-              Start Live Webcam Triage (For ASL Signers)
-            </button>
-            <button type="button" id="stop-webcam-btn" class="btn btn-danger hidden">
-              Stop Live Session
-            </button>
+
+          <div class="live-mode-split">
+            <div class="live-mode-card">
+              <div class="live-mode-header">
+                <strong>Real Camera Stream</strong>
+                <span class="data-badge badge-neutral">Beta · Live Camera</span>
+              </div>
+              <p class="helper-note">
+                For native ASL signers with a webcam (<code>640×480 @ 30 fps</code>, auto-stops at 60s).
+              </p>
+              <button type="button" id="start-webcam-btn" class="btn btn-primary">
+                Start Live Webcam (Beta)
+              </button>
+            </div>
+
+            <div class="live-mode-card live-mode-loopback">
+              <div class="live-mode-header">
+                <strong>Zero-Camera WebRTC Self-Test</strong>
+                <span class="data-badge badge-loopback">Loopback Self-Test · Not a live camera</span>
+              </div>
+              <p class="helper-note">
+                Streams same-origin <code>/clips/cdc-emergency-redflags-28s.mp4</code> via <code>captureStream(30)</code> into the real Sign-Speak WebRTC session without opening any camera.
+              </p>
+              <button type="button" id="start-loopback-btn" class="btn btn-outline">
+                Run Loopback Self-Test (CDC Public Domain)
+              </button>
+            </div>
+          </div>
+
+          <!-- 4-Step Real-Time WebRTC Handshake Lifecycle Strip -->
+          <div id="webrtc-handshake-bar" class="webrtc-handshake-bar" role="status" aria-live="polite">
+            <div class="webrtc-stage-pills">
+              <span id="rtc-step-token" class="rtc-pill">1. Token &amp; SDP</span>
+              <span id="rtc-step-admit" class="rtc-pill">2. Waiting / Admitted</span>
+              <span id="rtc-step-stream" class="rtc-pill">3. Live SLR Deltas</span>
+              <span id="rtc-step-final" class="rtc-pill">4. Final Lock</span>
+            </div>
+            <div class="webrtc-status-row">
+              <span id="webrtc-detail-text" class="webrtc-detail-text">WebRTC idle — choose Live Webcam (Beta) or Loopback Self-Test above.</span>
+              <button type="button" id="stop-webcam-btn" class="btn btn-danger hidden">
+                Stop &amp; Finalize Session
+              </button>
+            </div>
           </div>
         </div>
       </div>
 
       <!-- Patient Video Viewport & Always-On Persistent Captions -->
       <div class="video-stage-card">
+        <div id="loopback-notice-banner" class="loopback-notice-banner hidden" role="status" aria-live="polite">
+          Loopback Self-Test · CDC Public Domain · Not a live camera
+        </div>
+
         <div class="video-stage-topbar">
           <span id="video-stage-label" class="stage-tag">Patient ASL Video Feed</span>
           <span id="recognition-state-pill" class="state-chip state-idle" aria-live="polite">Idle · Ready</span>
