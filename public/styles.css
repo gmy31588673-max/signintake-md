@@ -1,4 +1,4 @@
-/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4 Release) */
+/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4.1 Release) */
 
 :root {
   --bg-page: #f3f6f9;
@@ -496,10 +496,10 @@ input[type="text"] {
   font-weight: 600;
 }
 
-/* v1.4 Live WebRTC Dual-Entry & Handshake Strip */
+/* v1.4.1 Live WebRTC Dual-Entry, Multi-Clip Selector & Handshake Strip */
 .live-mode-split {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: 1fr 1.2fr;
   gap: 10px;
 }
 
@@ -511,7 +511,7 @@ input[type="text"] {
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 8px;
+  gap: 9px;
 }
 
 .live-mode-loopback {
@@ -526,6 +526,50 @@ input[type="text"] {
   justify-content: space-between;
   gap: 6px;
   font-size: 0.92rem;
+}
+
+.loopback-picker-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.loopback-picker-label,
+.loopback-file-label {
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink-secondary);
+}
+
+.loopback-local-file-wrap {
+  background: #ffffff;
+  border: 1px dashed var(--amber-demo-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.loopback-privacy-hint {
+  font-size: 0.78rem;
+  color: var(--ink-muted);
+}
+
+.loopback-cost-note {
+  font-size: 0.81rem;
+  font-weight: 700;
+  color: var(--teal-primary);
+  background: var(--teal-tint);
+  border: 1px solid #b5dce4;
+  border-radius: 5px;
+  padding: 5px 9px;
+}
+
+.loopback-cost-note.cost-error {
+  color: var(--red-alert-ink);
+  background: var(--red-alert-bg);
+  border-color: var(--red-alert-border);
 }
 
 .webrtc-handshake-bar {
