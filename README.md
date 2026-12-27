@@ -1,4 +1,4 @@
-# SignIntake MD (v1.4.5)
+# SignIntake MD (v1.4.6)
 
 **First-10-Minute Bidirectional ASL-to-English & Signing-Avatar Urgent & ER Triage Workstation**  
 Built for **The IRIS 5 Hackathon: Build with Sign-Speak** (`https://www.sign-speak.com/hackathon`).
@@ -12,7 +12,7 @@ Built for **The IRIS 5 Hackathon: Build with Sign-Speak** (`https://www.sign-spe
     - **Official Sign-Speak SDP Media Ordering (`m=audio` #0 -> `m=video` #1)**: Prepends `pc.addTransceiver("audio")` before attaching the video track (`direction: "sendonly"`, verified active `RTCRtpSender` encodings, and logged Offer/Answer `m=` lines & codecs).
     - **Play-Then-Capture Direct `video.captureStream(30)`**: Verifies visible non-zero `<video>` geometry, executes `await video.play()` + first-frame advance before `video.captureStream(30)` (zero canvas bridging, zero paused pre-capture), enumerates all `outbound-rtp` entries individually, and awaits `slr.transcript.done` up to 20s.
 - **Nurse Triage Console (Right Station)**:
-  - **Negation-Aware Literal Clinical Extraction (P0 / P1 / P2)**: Extracts emergency red flags, standard urgent-care complaints, and high-risk clinical context with clause-level coordinated negation and post-position ASL negation (`none / gone / resolved`).
+  - **Negation-Aware Literal Clinical Extraction (`v1.4.6` P0 / P1 / P2)**: Extracts distinct emergency red flags — respiratory distress/dyspnea, chest pain/thoracic pressure, unspecified-site persistent pressure or pain (zero fabricated anatomy), acute cognitive confusion, difficulty waking/inability to stay awake, cyanosis, FAST stroke signs, seizure/syncope/concussion, airway anaphylaxis, and severe bleeding — plus standard urgent-care complaints and high-risk clinical context, guarded against coordinated/post-position negations and benign pressure contexts (`blood pressure`, `peer pressure`).
   - **Deaf Patient Safety Read-Back Gate**: Requires patient confirmation before handoff; flagging an error warns the nurse to summon a Certified Deaf Interpreter (CDI).
   - **Nurse Audio Readout (`POST /v1/audio/speech`) & ASL Signing Avatar Replies (`POST /v1/sign/generations`)**: 4 concise ER triage quick prompts + live custom ASL generation.
 
