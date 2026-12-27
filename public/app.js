@@ -1,4 +1,4 @@
-// SignIntake MD — Main Frontend Controller (v1.4.8 WebRTC 640x360 Bitrate/Resolution Lock, Full RTP/ICE Telemetry & Bounded 1/1 Self-Rescue)
+// SignIntake MD — Main Frontend Controller (v1.4.9 15fps High-Clarity Handshape Default, Single-Utterance ER Default, 0.0s Admitted Alignment & 900k Gentle SDP Hints)
 //
 // Root-cause fixes verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime §2)
 // and line-by-line diff against v1.4:
@@ -33,39 +33,48 @@ export const LOOPBACK_CLIP_PATH = "/clips/cdc-emergency-redflags-28s.mp4";
 export const MAX_LOOPBACK_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_LOOPBACK_DURATION_SEC = 60; // Hard 60s fuse before token minting
 export const DEFAULT_REALTIME_MODEL = "iris.5.gaze";
-export const DEFAULT_LOOPBACK_CONTINUOUS = true;
+export const DEFAULT_REALTIME_FPS = 15; // 15fps doubles bits/frame under 300-500kbps cross-border RTT links (matches Sign-Speak /v1 fps=15|30)
+export const DEFAULT_LOOPBACK_CONTINUOUS = false; // Single-utterance full-context default prevents early ER red-flag mis-locking; opt-in checkbox for multi-sentence
 export const DEFAULT_TAIL_DRAIN_MS = 1_200; // 1.2s post-ended frame & sign-hold flush before slr.stop
-export const DEFAULT_PREROLL_FRAMES = 30; // 1.0s @ 30fps pre-slr.start frame inclusion
-export const PRE_ADMISSION_PLAYBACK_RATE = 0.25; // Slow crawl during SDP/admission handshake -> 1.0x on admitted (zero seek, zero double-IDR spike)
+export const DEFAULT_PREROLL_FRAMES = 15; // 1.0s @ 15fps for live camera (loopback aligns cleanly to t=0.0s with preroll=0)
+export const PRE_ADMISSION_PLAYBACK_RATE = 0.25; // Slow crawl during SDP/admission handshake
+export const ADMITTED_REWIND_THRESHOLD_SEC = 0.35; // On admitted, in-place playing seek to 0.0s if handshake drifted >0.35s (zero pause, zero replaceTrack)
 
-// v1.4.8 WebRTC 640x360 ASL Handshape Stabilization & Bounded Self-Rescue Constants:
+// v1.4.8/v1.4.9 WebRTC 640x360 ASL Handshape Stabilization & Bounded Self-Rescue Constants:
 export const DEFAULT_DEGRADATION_PREFERENCE = "maintain-resolution";
 export const DEFAULT_VIDEO_CONTENT_HINT = "detail";
-export const DEFAULT_VIDEO_MAX_BITRATE_BPS = 900_000; // 900 kbps primary 640x360@30fps ceiling (prevents GCC burst-overuse -> 150kbps collapse)
+export const DEFAULT_VIDEO_MAX_BITRATE_BPS = 900_000; // 900 kbps primary 640x360 ceiling (prevents GCC burst-overuse -> 150kbps collapse)
 export const STAGE1_CLAMP_MAX_BITRATE_BPS = 720_000; // 720 kbps Stage-1 in-place GCC send-queue drain ceiling
 export const RETRY_VIDEO_MAX_BITRATE_BPS = 750_000; // 750 kbps Stage-2 bounded 1/1 auto-reopen ceiling
 export const TARGET_MIN_SIGNING_WIDTH = 640;
 export const MAX_BANDWIDTH_AUTO_RETRIES = 1; // Strict quota guardrail: at most 1 auto-reopen per user click
 
+// Conservative remote-answer SDP hints aligned with the 900 kbps ceiling (safe min=300 so high-RTT links never choke)
+export const SDP_BITRATE_HINTS_900K = Object.freeze({
+  minKbps: 300,
+  startKbps: 750,
+  maxKbps: 900
+});
+
 export const VIDEO_ENCODING_PROFILES = {
   primary: {
     name: "primary",
     maxBitrate: DEFAULT_VIDEO_MAX_BITRATE_BPS,
-    maxFramerate: 30,
+    maxFramerate: DEFAULT_REALTIME_FPS,
     scaleResolutionDownBy: 1.0,
     degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
   },
   stabilize: {
     name: "stabilize",
     maxBitrate: STAGE1_CLAMP_MAX_BITRATE_BPS,
-    maxFramerate: 30,
+    maxFramerate: DEFAULT_REALTIME_FPS,
     scaleResolutionDownBy: 1.0,
     degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
   },
   retry_conservative: {
     name: "retry_conservative",
     maxBitrate: RETRY_VIDEO_MAX_BITRATE_BPS,
-    maxFramerate: 30,
+    maxFramerate: DEFAULT_REALTIME_FPS,
     scaleResolutionDownBy: 1.0,
     degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
   }
@@ -169,19 +178,107 @@ export function estimateRealtimeWebRtcCost(durationSec, requestedModel = "iris.5
 }
 
 // Builds `/api/realtime-token` POST body aligned with existing backend `api/realtime-token.js`
-// (`Sign-Speak-Beta: slr-continuous` + `session.slr.continuous = true`). Defaults to `iris.5.gaze`
-// and upgrades `iris.5.glimpse` -> `iris.5.glance` because Sign-Speak rejects glimpse as final continuous model.
+// (`Sign-Speak-Beta: slr-continuous` + `session.slr.continuous = true` when continuous is enabled).
+// Defaults to `iris.5.gaze` + `fps: 15` (high-clarity handshape) + `continuous: false` (full-context ER triage).
 export function buildRealtimeTokenRequestPayload({
   requestedModel = DEFAULT_REALTIME_MODEL,
-  fps = 30,
+  fps = DEFAULT_REALTIME_FPS,
   continuous = DEFAULT_LOOPBACK_CONTINUOUS
 } = {}) {
   const est = estimateRealtimeWebRtcCost(0, requestedModel || DEFAULT_REALTIME_MODEL);
   return {
     model: est.effectiveModel,
-    fps: fps === 15 ? 15 : 30,
+    fps: Number(fps) === 30 ? 30 : 15,
     continuous: Boolean(continuous)
   };
+}
+
+// A/B URL switches: `?rtcStable=0` disables SDP hints & maintain-resolution override; `?rtcFps=30` overrides UI fps.
+export function isStableVideoProfileEnabled(search = null) {
+  try {
+    const qs =
+      search ?? (typeof location !== "undefined" && location ? String(location.search || "") : "");
+    return !/[?&]rtcStable=0\b/.test(qs);
+  } catch {
+    return true;
+  }
+}
+
+export function resolveRealtimeTargetFps(uiValue = null, search = null) {
+  try {
+    const qs =
+      search ?? (typeof location !== "undefined" && location ? String(location.search || "") : "");
+    const m = qs.match(/[?&]rtcFps=(15|30)\b/);
+    if (m) return Number(m[1]);
+  } catch {}
+  const parsed = Number(uiValue);
+  if (parsed === 30) return 30;
+  if (parsed === 15) return 15;
+  return DEFAULT_REALTIME_FPS;
+}
+
+const BITRATE_HINT_CODECS = /^(VP8|VP9|H264|AV1)$/i;
+
+// Adds conservative `x-google-min/start/max-bitrate` fmtp hints to primary video codecs only (never audio/rtx/red/ulpfec).
+export function applyVideoBitrateHintsToSdp(sdpText, profile = SDP_BITRATE_HINTS_900K) {
+  const raw = String(sdpText || "");
+  const result = { sdp: raw, modified: false, payloadTypes: [], bandwidthLines: [] };
+  if (!raw) return result;
+
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const hint = `x-google-min-bitrate=${profile.minKbps};x-google-start-bitrate=${profile.startKbps};x-google-max-bitrate=${profile.maxKbps}`;
+
+  let vStart = -1;
+  let vEnd = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith("m=")) {
+      if (vStart >= 0) {
+        vEnd = i;
+        break;
+      }
+      if (lines[i].startsWith("m=video")) vStart = i;
+    }
+  }
+  if (vStart < 0 || /^m=video\s+0\s/.test(lines[vStart])) return result;
+
+  const pts = [];
+  for (let i = vStart + 1; i < vEnd; i++) {
+    const m = lines[i].match(/^a=rtpmap:(\d+)\s+([A-Za-z0-9-]+)\//);
+    if (m && BITRATE_HINT_CODECS.test(m[2])) pts.push({ pt: m[1], codec: m[2] });
+    if (/^b=(AS|TIAS):/i.test(lines[i])) result.bandwidthLines.push(lines[i]);
+  }
+  if (pts.length === 0) return result;
+
+  const out = lines.slice(0, vStart + 1);
+  const section = lines.slice(vStart + 1, vEnd);
+  for (const line of section) {
+    const fm = line.match(/^a=fmtp:(\d+)\s+(.*)$/);
+    if (fm && pts.some((p) => p.pt === fm[1])) {
+      if (/x-google-(start|min|max)-bitrate/.test(fm[2])) {
+        out.push(line);
+      } else {
+        out.push(`a=fmtp:${fm[1]} ${fm[2]};${hint}`);
+        result.modified = true;
+      }
+      continue;
+    }
+    out.push(line);
+    const rm = line.match(/^a=rtpmap:(\d+)\s/);
+    if (
+      rm &&
+      pts.some((p) => p.pt === rm[1]) &&
+      !section.some((l) => l.startsWith(`a=fmtp:${rm[1]} `))
+    ) {
+      out.push(`a=fmtp:${rm[1]} ${hint}`);
+      result.modified = true;
+    }
+  }
+  out.push(...lines.slice(vEnd));
+
+  result.payloadTypes = pts.map((p) => `${p.pt}/${p.codec}`);
+  result.sdp = out.join(eol);
+  return result;
 }
 
 export function resolveLoopbackSourceDescriptor({
@@ -307,6 +404,7 @@ export function createRealtimeProtocolController({
   nextEventId = createClientEventIdGenerator(),
   nowMs = () => Date.now(),
   prerollFrames = DEFAULT_PREROLL_FRAMES,
+  deferStartUntilAdmittedReady = false,
   tailDrainMs = DEFAULT_TAIL_DRAIN_MS,
   admissionTimeoutMs = 25_000,
   finalizeTimeoutMs = 20_000,
@@ -594,28 +692,47 @@ export function createRealtimeProtocolController({
           clearTimer(admissionTimer);
           admissionTimer = null;
         }
-        appendDiag("IN <-", "session.admitted", "Worker ready -> starting slr.start");
+        appendDiag(
+          "IN <-",
+          "session.admitted",
+          deferStartUntilAdmittedReady
+            ? "Worker ready -> aligning media to 0.0s @ 1.0x before slr.start"
+            : "Worker ready -> starting slr.start"
+        );
         phase = "active_signing";
-        onAdmitted();
-        const startPayload =
-          typeof prerollFrames === "number" && prerollFrames > 0
-            ? { type: "slr.start", preroll_frames: Math.round(prerollFrames) }
-            : { type: "slr.start" };
-        emitClientEvent(startPayload);
-        onStageChange({
-          phase,
-          step: 2,
-          detail: isLoopback
-            ? `Admitted · Sent slr.start (preroll=${startPayload.preroll_frames ?? 0} · ${resolvedDisclaimer})`
-            : "Admitted · Sent slr.start (Live Webcam 60s cap)",
-          variant: "working",
-          sourceMode
-        });
-        quotaCapTimer = setTimer(() => {
-          if ((phase === "active_signing" || phase === "draining_tail") && !closed) {
-            this.requestStop("Auto-finalizing at 60s cap to protect account quota...");
-          }
-        }, maxActiveDurationMs);
+
+        const emitStartAndArmQuota = () => {
+          if (closed || phase !== "active_signing") return;
+          const startPayload =
+            typeof prerollFrames === "number" && prerollFrames > 0
+              ? { type: "slr.start", preroll_frames: Math.round(prerollFrames) }
+              : { type: "slr.start" };
+          emitClientEvent(startPayload);
+          onStageChange({
+            phase,
+            step: 2,
+            detail: isLoopback
+              ? `Admitted · Sent slr.start (preroll=${startPayload.preroll_frames ?? 0} · ${resolvedDisclaimer})`
+              : "Admitted · Sent slr.start (Live Webcam 60s cap)",
+            variant: "working",
+            sourceMode
+          });
+          quotaCapTimer = setTimer(() => {
+            if ((phase === "active_signing" || phase === "draining_tail") && !closed) {
+              this.requestStop("Auto-finalizing at 60s cap to protect account quota...");
+            }
+          }, maxActiveDurationMs);
+        };
+
+        if (deferStartUntilAdmittedReady) {
+          Promise.resolve()
+            .then(() => onAdmitted())
+            .catch(() => {})
+            .finally(() => emitStartAndArmQuota());
+        } else {
+          onAdmitted();
+          emitStartAndArmQuota();
+        }
         return;
       }
 
@@ -1048,9 +1165,12 @@ function refreshLoopbackSelectorUI() {
       const contOn = el("webrtc-continuous-checkbox")
         ? Boolean(el("webrtc-continuous-checkbox").checked)
         : DEFAULT_LOOPBACK_CONTINUOUS;
+      const targetFps = resolveRealtimeTargetFps(el("webrtc-fps-select")?.value);
       costBox.textContent = `${srcNote} · Est. WebRTC cost: ~$${est.usdFormatted} (${
         est.creditsFormatted
-      } credits) on ${est.effectiveModel} · Continuous ${contOn ? "ON ($0 extra)" : "OFF"} · ≤60s guardrail`;
+      } credits) on ${est.effectiveModel} @ ${targetFps}fps · ${
+        contOn ? "Continuous ON ($0 extra)" : "Single-Utterance ER Default"
+      } · ≤60s guardrail`;
     } else {
       costBox.textContent = `Local clip selected (${(desc.fileSizeBytes / (1024 * 1024)).toFixed(
         1
@@ -3016,6 +3136,7 @@ export function createOutboundFramesWatchdog({
   onZeroFramesWarning = () => {},
   onRecovered = () => {},
   sourceVideoWidth = TARGET_MIN_SIGNING_WIDTH,
+  targetFps = DEFAULT_REALTIME_FPS,
   allowAutoReopen = false,
   autoRetryCount = 0,
   maxAutoRetries = MAX_BANDWIDTH_AUTO_RETRIES,
@@ -3044,6 +3165,7 @@ export function createOutboundFramesWatchdog({
   let prevVideoTime = video ? Number(video.currentTime || 0) : null;
   let prevStatsSample = null;
 
+  const resolvedTargetFps = Number(targetFps) === 30 ? 30 : 15;
   const bandwidthMonitor = createBandwidthDegradationMonitor({
     sourceVideoWidth:
       video && Number(video.videoWidth) > 0 ? Number(video.videoWidth) : sourceVideoWidth,
@@ -3051,9 +3173,11 @@ export function createOutboundFramesWatchdog({
     autoRetryCount,
     maxAutoRetries,
     getClipProgressRatio,
+    severeFpsFloor: resolvedTargetFps <= 15 ? 8 : 15,
     onStage1Stabilize: async () => {
       await applyVideoSenderEncodingPolicy(sender, sender?.track || track, {
         profile: "stabilize",
+        maxFramerate: resolvedTargetFps,
         logNote: onLog,
         tag: "sender.stage1_stabilized"
       });
@@ -3450,7 +3574,9 @@ export async function prepareLoopbackMediaStream(
   {
     logMediaNote = () => {},
     checkAssetFn = checkLocalAssetExists,
+    fps = DEFAULT_REALTIME_FPS,
     preAdmissionRate = PRE_ADMISSION_PLAYBACK_RATE,
+    rewindThresholdSec = ADMITTED_REWIND_THRESHOLD_SEC,
     localFile = state.loopbackLocalFile,
     localBlobUrl = state.loopbackLocalBlobUrl,
     setLocalBlobUrl = (u) => {
@@ -3462,6 +3588,7 @@ export async function prepareLoopbackMediaStream(
     }
   } = {}
 ) {
+  const safeFps = Number(fps) === 30 ? 30 : 15;
   const vis = inspectVideoElementVisibility(video, { autoUnhide: true });
   logMediaNote(
     "media.visibility",
@@ -3594,12 +3721,11 @@ export async function prepareLoopbackMediaStream(
     throw new Error("video.play() resolved but element remained paused; click Run Loopback Self-Test directly.");
   }
 
-  const { stream, videoTrack } = captureVideoElementStream(video, 30, {
+  const { stream, videoTrack } = captureVideoElementStream(video, safeFps, {
     contentHint: DEFAULT_VIDEO_CONTENT_HINT
   });
 
-  // Slow-crawl at `0.25x` while token + SDP + waiting room complete (~1.2–2.5s -> only ~0.3–0.6s advance,
-  // 100% covered by `preroll_frames: 30`), avoiding `>2.0s` rewind + `replaceTrack()` double-IDR burst on admission!
+  // Slow-crawl at `0.25x` while token + SDP + waiting room complete so track stays alive without drifting far.
   if (typeof preAdmissionRate === "number" && preAdmissionRate > 0 && preAdmissionRate < 1.0) {
     try {
       video.playbackRate = preAdmissionRate;
@@ -3609,7 +3735,7 @@ export async function prepareLoopbackMediaStream(
   const dimLabel = rawW && rawH ? `${rawW}x${rawH}, ` : "";
   logMediaNote(
     "media.captured_after_play",
-    `v1.4.8 play() -> captureStream(30) (${dimLabel}${actualDuration.toFixed(
+    `v1.4.9 play() -> captureStream(${safeFps}) (${dimLabel}${actualDuration.toFixed(
       1
     )}s, rs=${video.readyState}, paused=${Boolean(video.paused)}, preRate=${Number(
       video.playbackRate || 1
@@ -3629,9 +3755,9 @@ export async function prepareLoopbackMediaStream(
     }
     await new Promise((r) => setTimeout(r, 45));
     if (video.paused) {
-      throw new Error("Cannot recapture captureStream(30): <video> is still paused.");
+      throw new Error(`Cannot recapture captureStream(${safeFps}): <video> is still paused.`);
     }
-    return captureVideoElementStream(video, 30, { contentHint: DEFAULT_VIDEO_CONTENT_HINT });
+    return captureVideoElementStream(video, safeFps, { contentHint: DEFAULT_VIDEO_CONTENT_HINT });
   }
 
   return {
@@ -3640,26 +3766,61 @@ export async function prepareLoopbackMediaStream(
     durationSec: actualDuration,
     sourceWidth: rawW || TARGET_MIN_SIGNING_WIDTH,
     sourceHeight: rawH || 360,
+    fps: safeFps,
     // On `session.admitted`:
-    // - Restore `video.playbackRate = 1.0` smoothly with ZERO `currentTime` seek and ZERO `replaceTrack()`!
-    // - Only if waiting room queued > ~8s (`video.currentTime > 2.0` even at `0.25x`), rewind to 0.0s & rebind.
+    // - Restore `video.playbackRate = 1.0`.
+    // - If handshake/waiting room drifted past `rewindThresholdSec` (0.35s default — e.g. t=1.83s),
+    //   perform an IN-PLACE playing seek `video.currentTime = 0` (ZERO pause, ZERO replaceTrack!)
+    //   and await `seeked` (max 160ms) so `slr.start` aligns cleanly to `0.00s @ 1.0x` with zero slow-mo preroll!
     startPlaybackOnAdmitted: async (senderToRebind = null, onReboundStream = () => {}) => {
       try {
         video.playbackRate = 1.0;
       } catch {}
-      if (
-        Number(video.currentTime) > 2.0 &&
-        senderToRebind &&
-        typeof senderToRebind.replaceTrack === "function"
-      ) {
+      const driftedSec = Number(video.currentTime) || 0;
+      if (driftedSec > rewindThresholdSec) {
         video.currentTime = 0;
-        await video.play();
-        const fresh = await recaptureWhileActivelyPlaying();
-        if (fresh.stream) onReboundStream(fresh.stream);
-        await senderToRebind.replaceTrack(fresh.videoTrack);
+        await new Promise((resolve) => {
+          let settled = false;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (typeof video.removeEventListener === "function") {
+              video.removeEventListener("seeked", finish);
+            }
+            resolve();
+          };
+          if (typeof video.addEventListener === "function") {
+            video.addEventListener("seeked", finish, { once: true });
+          }
+          setTimeout(finish, 160);
+        });
+        if (video.paused && !video.ended) {
+          try {
+            await video.play();
+          } catch (err) {
+            logMediaNote("media.play_error", err?.message || "video.play() rejected after seek");
+          }
+        }
+        // Only fall back to replaceTrack if the existing track actually died during waiting room
+        if (
+          senderToRebind &&
+          senderToRebind.track?.readyState === "ended" &&
+          typeof senderToRebind.replaceTrack === "function"
+        ) {
+          const fresh = await recaptureWhileActivelyPlaying();
+          if (fresh.stream) onReboundStream(fresh.stream);
+          await senderToRebind.replaceTrack(fresh.videoTrack);
+          logMediaNote(
+            "media.admitted_rewound_rebound",
+            `Ended waiting-room track -> aligned 0.00s & rebound (${fresh.videoTrack.id})`
+          );
+          return;
+        }
         logMediaNote(
-          "media.admitted_rewound_rebound",
-          `Waiting room >8s -> restarted play() at 0.0s & rebound fresh playing track (${fresh.videoTrack.id})`
+          "media.admitted_aligned_zero",
+          `Aligned start from t=${driftedSec.toFixed(2)}s -> t=${(
+            Number(video.currentTime) || 0
+          ).toFixed(2)}s @ 1.00x (in-place playing seek, zero pause, zero replaceTrack)`
         );
         return;
       }
@@ -3688,6 +3849,8 @@ async function startRealtimeWebRtcSession(
 
   const activeRunToken = ++state.webrtcRunToken;
   const isLoopback = mode === "loopback";
+  const targetFps = resolveRealtimeTargetFps(el("webrtc-fps-select")?.value);
+  const stableProfileOn = isStableVideoProfileEnabled();
   const encodingProfileName = isAutoRetry ? "retry_conservative" : "primary";
   const activeProfile = VIDEO_ENCODING_PROFILES[encodingProfileName];
   let loopbackDesc = null;
@@ -3736,9 +3899,9 @@ async function startRealtimeWebRtcSession(
   }
 
   appendUiDiagLine(
-    `[+0.00s] SYS · session.init · v1.4.8 mode=${controllerMode} attempt=${
+    `[+0.00s] SYS · session.init · v1.4.9 mode=${controllerMode} attempt=${
       autoRetryAttempt + 1
-    } profile=${encodingProfileName}(maxBr=${Math.round(
+    } fps=${targetFps} stable=${stableProfileOn ? "on" : "off(?rtcStable=0)"} profile=${encodingProfileName}(maxBr=${Math.round(
       activeProfile.maxBitrate / 1000
     )}kbps,degPref=${activeProfile.degradationPreference}) sdp=audio_first_video_sendonly${
       isLoopback ? ` (${disclaimerText})` : " (Live Webcam Beta)"
@@ -3803,6 +3966,7 @@ async function startRealtimeWebRtcSession(
 
     if (isLoopback) {
       const prep = await prepareLoopbackMediaStream(video, loopbackDesc, {
+        fps: targetFps,
         logMediaNote: (tag, summary) => {
           appendUiDiagLine(`[+0.05s] SYS · ${tag} · ${summary}`);
         }
@@ -3820,7 +3984,7 @@ async function startRealtimeWebRtcSession(
       );
       mediaStream = await navigator.mediaDevices.getUserMedia({
         audio: false,
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: targetFps } }
       });
       primaryVideoTrack = mediaStream.getVideoTracks()[0] || null;
       if (primaryVideoTrack) {
@@ -3841,7 +4005,7 @@ async function startRealtimeWebRtcSession(
         } catch {}
         return { stream: null, videoTrack: cloned };
       };
-      appendUiDiagLine("[+0.10s] SYS · media.webcam_ready · getUserMedia 640x480@30fps contentHint=detail active");
+      appendUiDiagLine(`[+0.10s] SYS · media.webcam_ready · getUserMedia 640x480@${targetFps}fps contentHint=detail active`);
     }
     state.webrtcStream = mediaStream;
 
@@ -3851,7 +4015,7 @@ async function startRealtimeWebRtcSession(
       : DEFAULT_LOOPBACK_CONTINUOUS;
     const tokenReqPayload = buildRealtimeTokenRequestPayload({
       requestedModel,
-      fps: 30,
+      fps: targetFps,
       continuous: continuousChecked
     });
     const est = estimateRealtimeWebRtcCost(streamDurationSec, tokenReqPayload.model);
@@ -3912,7 +4076,9 @@ async function startRealtimeWebRtcSession(
       },
       {
         videoDirection: "sendonly",
-        encodingProfile: encodingProfileName
+        encodingProfile: encodingProfileName,
+        maxFramerate: targetFps,
+        degradationPreference: stableProfileOn ? DEFAULT_DEGRADATION_PREFERENCE : "balanced"
       }
     );
     state.webrtcSender = videoSender;
@@ -3949,6 +4115,8 @@ async function startRealtimeWebRtcSession(
     const controller = createRealtimeProtocolController({
       sourceMode: controllerMode,
       disclaimerLabel: disclaimerText,
+      prerollFrames: isLoopback ? 0 : targetFps,
+      deferStartUntilAdmittedReady: isLoopback,
       sendJson: (obj) => {
         if (dc.readyState === "open") {
           dc.send(JSON.stringify(obj));
@@ -3961,7 +4129,7 @@ async function startRealtimeWebRtcSession(
         updateWebRtcStageUI({ step, detail, variant });
         setRecognitionStatus(detail, variant === "error" ? "error" : variant);
       },
-      onAdmitted: () => {
+      onAdmitted: async () => {
         if (isLoopback) {
           state.webrtcEndedHandler = () => {
             if (state.webrtcController) {
@@ -3974,7 +4142,7 @@ async function startRealtimeWebRtcSession(
             }
           };
           video.addEventListener("ended", state.webrtcEndedHandler, { once: true });
-          startLoopbackPlayback(videoSender, (s) => state.webrtcExtraStreams.push(s));
+          await startLoopbackPlayback(videoSender, (s) => state.webrtcExtraStreams.push(s));
         }
 
         const admitDiag = collectMediaPipelineDiagnostics({
@@ -3997,7 +4165,9 @@ async function startRealtimeWebRtcSession(
             })
             .then(() =>
               applyVideoSenderEncodingPolicy(videoSender, videoSender?.track, {
-                profile: encodingProfileName
+                profile: encodingProfileName,
+                maxFramerate: targetFps,
+                degradationPreference: stableProfileOn ? DEFAULT_DEGRADATION_PREFERENCE : "balanced"
               })
             )
             .then(() => {
@@ -4014,6 +4184,7 @@ async function startRealtimeWebRtcSession(
           video,
           track: primaryVideoTrack,
           sourceVideoWidth,
+          targetFps,
           allowAutoReopen: isLoopback,
           autoRetryCount: autoRetryAttempt,
           maxAutoRetries: MAX_BANDWIDTH_AUTO_RETRIES,
@@ -4208,11 +4379,40 @@ async function startRealtimeWebRtcSession(
 
     const answerSdp = await sdpRes.text();
     const answerInfo = summarizeSdpMediaSections(answerSdp);
-    await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    let appliedHintedAnswer = false;
+    if (stableProfileOn) {
+      const hinted = applyVideoBitrateHintsToSdp(answerSdp, SDP_BITRATE_HINTS_900K);
+      if (hinted.bandwidthLines.length > 0) {
+        controller.logSystemNote(
+          "sdp.answer_bandwidth_cap",
+          `server video section declares ${hinted.bandwidthLines.join(" ")} (kept as-is)`
+        );
+      }
+      if (hinted.modified) {
+        try {
+          await pc.setRemoteDescription({ type: "answer", sdp: hinted.sdp });
+          appliedHintedAnswer = true;
+          controller.logSystemNote(
+            "sdp.bitrate_hints",
+            `x-google min/start/max=${SDP_BITRATE_HINTS_900K.minKbps}/${SDP_BITRATE_HINTS_900K.startKbps}/${SDP_BITRATE_HINTS_900K.maxKbps}kbps on PT ${hinted.payloadTypes.join(",")}`
+          );
+        } catch (err) {
+          controller.logSystemNote(
+            "sdp.bitrate_hints_rejected",
+            `${err?.message || "setRemoteDescription rejected hinted answer"} -> fallback to raw answer`
+          );
+        }
+      }
+    }
+    if (!appliedHintedAnswer) {
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    }
 
     // Re-apply & verify sender encoding policy AFTER setRemoteDescription in case browser populated encodings during SDP negotiation
     await applyVideoSenderEncodingPolicy(videoSender, primaryVideoTrack, {
       profile: encodingProfileName,
+      maxFramerate: targetFps,
+      degradationPreference: stableProfileOn ? DEFAULT_DEGRADATION_PREFERENCE : "balanced",
       logNote: (t, s) => controller.logSystemNote(t, s),
       tag: "sender.post_answer_verified"
     });
@@ -4547,6 +4747,12 @@ function bindEvents() {
 
   if (el("webrtc-continuous-checkbox")) {
     el("webrtc-continuous-checkbox").addEventListener("change", () => {
+      refreshLoopbackSelectorUI();
+    });
+  }
+
+  if (el("webrtc-fps-select")) {
+    el("webrtc-fps-select").addEventListener("change", () => {
       refreshLoopbackSelectorUI();
     });
   }

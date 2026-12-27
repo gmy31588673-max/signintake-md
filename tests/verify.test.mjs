@@ -33,11 +33,17 @@ import {
   RETRY_VIDEO_MAX_BITRATE_BPS,
   MAX_BANDWIDTH_AUTO_RETRIES,
   PRE_ADMISSION_PLAYBACK_RATE,
+  ADMITTED_REWIND_THRESHOLD_SEC,
+  SDP_BITRATE_HINTS_900K,
+  applyVideoBitrateHintsToSdp,
+  isStableVideoProfileEnabled,
+  resolveRealtimeTargetFps,
   LOOPBACK_DISCLAIMER_CDC,
   LOOPBACK_DISCLAIMER_LOCAL,
   MAX_LOOPBACK_DURATION_SEC,
   MAX_LOOPBACK_FILE_BYTES,
   DEFAULT_REALTIME_MODEL,
+  DEFAULT_REALTIME_FPS,
   DEFAULT_LOOPBACK_CONTINUOUS,
   DEFAULT_TAIL_DRAIN_MS,
   DEFAULT_PREROLL_FRAMES
@@ -295,23 +301,37 @@ test("v1.4.7 Loopback selector resolves Sample 1/2/3 and validates Local Unseen 
   assert.equal(estGaze.usdFormatted, "0.28");
 });
 
-// 7. Continuous Mode Token Request Payload + Backend `Sign-Speak-Beta: slr-continuous` End-to-End Verification
-test("v1.4.7 defaults to iris.5.gaze + continuous:true, upgrades glimpse->glance, and backend /api/realtime-token sends Sign-Speak-Beta: slr-continuous header", async () => {
+// 7. Token Request Payload (v1.4.9: default iris.5.gaze + fps:15 + single-utterance continuous:false; opt-in continuous sends Sign-Speak-Beta header)
+test("v1.4.9 defaults to iris.5.gaze + fps:15 + continuous:false (single-utterance ER default), upgrades glimpse->glance, and opt-in continuous sends Sign-Speak-Beta header", async () => {
   assert.equal(DEFAULT_REALTIME_MODEL, "iris.5.gaze");
-  assert.equal(DEFAULT_LOOPBACK_CONTINUOUS, true);
+  assert.equal(DEFAULT_REALTIME_FPS, 15);
+  assert.equal(DEFAULT_LOOPBACK_CONTINUOUS, false);
 
   const defPayload = buildRealtimeTokenRequestPayload();
   assert.deepEqual(defPayload, {
     model: "iris.5.gaze",
-    fps: 30,
+    fps: 15,
+    continuous: false
+  });
+
+  const optInContinuousPayload = buildRealtimeTokenRequestPayload({
+    requestedModel: "iris.5.gaze",
+    fps: 15,
+    continuous: true
+  });
+  assert.deepEqual(optInContinuousPayload, {
+    model: "iris.5.gaze",
+    fps: 15,
     continuous: true
   });
 
   const upgradedPayload = buildRealtimeTokenRequestPayload({
     requestedModel: "iris.5.glimpse",
+    fps: 30,
     continuous: true
   });
   assert.equal(upgradedPayload.model, "iris.5.glance");
+  assert.equal(upgradedPayload.fps, 30);
   assert.equal(upgradedPayload.continuous, true);
 
   const origFetch = globalThis.fetch;
@@ -340,13 +360,30 @@ test("v1.4.7 defaults to iris.5.gaze + continuous:true, upgrades glimpse->glance
   };
 
   try {
+    // 1) Default single-utterance @ 15fps -> no beta header, fps=15
+    const mockResDef = createMockRes();
+    await realtimeTokenHandler(
+      {
+        method: "POST",
+        url: "/api/realtime-token",
+        headers: { "x-forwarded-for": "127.0.0.76" },
+        body: defPayload
+      },
+      mockResDef
+    );
+    assert.equal(mockResDef.statusCode, 200);
+    assert.equal(capturedBody.session.slr.fps, 15);
+    assert.equal(capturedBody.session.slr.continuous, undefined);
+    assert.equal(capturedHeaders["Sign-Speak-Beta"], undefined);
+
+    // 2) Opt-in continuous @ 15fps -> sends Sign-Speak-Beta: slr-continuous
     const mockRes = createMockRes();
     await realtimeTokenHandler(
       {
         method: "POST",
         url: "/api/realtime-token",
         headers: { "x-forwarded-for": "127.0.0.77" },
-        body: defPayload
+        body: optInContinuousPayload
       },
       mockRes
     );
@@ -354,6 +391,7 @@ test("v1.4.7 defaults to iris.5.gaze + continuous:true, upgrades glimpse->glance
     assert.match(capturedUrl, /\/v1\/realtime\/client_secrets$/);
     assert.equal(capturedHeaders["Sign-Speak-Beta"], "slr-continuous");
     assert.equal(capturedBody.session.slr.model, "iris.5.gaze");
+    assert.equal(capturedBody.session.slr.fps, 15);
     assert.equal(capturedBody.session.slr.continuous, true);
   } finally {
     globalThis.fetch = origFetch;
@@ -362,9 +400,9 @@ test("v1.4.7 defaults to iris.5.gaze + continuous:true, upgrades glimpse->glance
   }
 });
 
-// 8. `slr.start` sends `preroll_frames: 30` + unique top-level `event_id`
-test("v1.4.7 slr.start carries top-level unique event_id and preroll_frames:30 while slr.stop carries unique event_id and handles multi-segment continuous deltas", () => {
-  assert.equal(DEFAULT_PREROLL_FRAMES, 30);
+// 8. `slr.start` sends `preroll_frames: 15` (default 1.0s @ 15fps) + unique top-level `event_id`
+test("v1.4.9 slr.start carries top-level unique event_id and preroll_frames:15 while slr.stop carries unique event_id and handles multi-segment continuous deltas", () => {
+  assert.equal(DEFAULT_PREROLL_FRAMES, 15);
   const sentPackets = [];
   const updates = [];
   let closed = false;
@@ -386,7 +424,7 @@ test("v1.4.7 slr.start carries top-level unique event_id and preroll_frames:30 w
   assert.equal(sentPackets.length, 1);
   assert.deepEqual(Object.keys(sentPackets[0]).sort(), ["event_id", "preroll_frames", "type"]);
   assert.equal(sentPackets[0].type, "slr.start");
-  assert.equal(sentPackets[0].preroll_frames, 30);
+  assert.equal(sentPackets[0].preroll_frames, 15);
 
   controller.onDataChannelMessage(
     JSON.stringify({
@@ -884,7 +922,7 @@ test("v1.4.8 applyVideoSenderEncodingPolicy & configurePeerMediaTransceivers loc
   };
   const mockTrack = { id: "vid_1", kind: "video", readyState: "live", enabled: false, muted: false };
 
-  // Primary profile (900 kbps, 30fps, scaleResolutionDownBy=1.0, maintain-resolution)
+  // Primary profile (900 kbps, default 15fps high-clarity handshape, scaleResolutionDownBy=1.0, maintain-resolution)
   const resPrimary = await applyVideoSenderEncodingPolicy(mockSender, mockTrack, { profile: "primary" });
   assert.equal(resPrimary.applied, true);
   assert.equal(mockTrack.enabled, true);
@@ -892,7 +930,7 @@ test("v1.4.8 applyVideoSenderEncodingPolicy & configurePeerMediaTransceivers loc
   assert.equal(mockSender.getParameters().degradationPreference, "maintain-resolution");
   assert.equal(mockSender.getParameters().encodings[0].active, true);
   assert.equal(mockSender.getParameters().encodings[0].maxBitrate, 900_000);
-  assert.equal(mockSender.getParameters().encodings[0].maxFramerate, 30);
+  assert.equal(mockSender.getParameters().encodings[0].maxFramerate, 15);
   assert.equal(mockSender.getParameters().encodings[0].scaleResolutionDownBy, 1.0);
 
   // Stage-1 in-place stabilize profile (720 kbps)
@@ -1270,19 +1308,190 @@ test("v1.4.8 createOutboundFramesWatchdog clamps sender to 720kbps on Poll 1 and
   assert.equal(bannerUpdates.at(-1).level, "reopening");
   wd.stop();
 
-  // Verify pre-admission 0.25x crawl -> 1.0x on session.admitted keeps currentTime <= 0.8s across 3s handshake with ZERO seek!
+  // Verify pre-admission 0.25x crawl -> 1.0x on session.admitted:
+  // Short handshake (<=0.35s drift) does zero seeks; long waiting-room drift (>0.35s, e.g. t=1.83s) aligns cleanly to 0.00s in-place (zero pause, zero replaceTrack!)
   assert.equal(PRE_ADMISSION_PLAYBACK_RATE, 0.25);
+  assert.equal(ADMITTED_REWIND_THRESHOLD_SEC, 0.35);
   const vid = createMockVideoElement({ duration: 28, videoWidth: 640, videoHeight: 360 });
   const prep = await prepareLoopbackMediaStream(
     vid,
     resolveLoopbackSourceDescriptor({ sourceKey: "sample-1" }),
     { checkAssetFn: async () => true }
   );
+  assert.equal(prep.fps, 15);
   assert.equal(prep.videoTrack.contentHint, "detail");
   assert.equal(vid.playbackRate, 0.25, "Must crawl at 0.25x during pre-admission handshake");
-  vid.advanceClock(3.0); // Simulate 3.0s token + ICE + waiting room handshake
-  assert.ok(vid.currentTime < 0.85, `Expected <0.85s advance during 3s handshake, got ${vid.currentTime}s`);
+  vid.advanceClock(1.0); // ~0.28s advance (<= 0.35s) -> zero seek
   await prep.startPlaybackOnAdmitted(sender);
   assert.equal(vid.playbackRate, 1.0, "Must restore 1.0x playback immediately on session.admitted");
-  assert.equal(vid._stats().seekWriteCount, 0, "Must execute ZERO currentTime seeks on normal admission");
+  assert.equal(vid._stats().seekWriteCount, 0, "Must execute ZERO seeks when drift <= 0.35s");
+});
+
+// 26. NEW v1.4.9 Test: Long Waiting-Room Drift (t=1.83s) Aligns to 0.00s @ 1.0x In-Place BEFORE slr.start (Zero Pause, Zero replaceTrack, Zero Slow-Mo Preroll)
+test("v1.4.9 aligns drifted loopback (t=1.83s) cleanly to 0.00s @ 1.0x in-place before emitting slr.start with preroll=0", async () => {
+  const vid = createMockVideoElement({ duration: 28, videoWidth: 640, videoHeight: 360 });
+  const logs = [];
+  const prep = await prepareLoopbackMediaStream(
+    vid,
+    resolveLoopbackSourceDescriptor({ sourceKey: "sample-1" }),
+    {
+      checkAssetFn: async () => true,
+      logMediaNote: (tag, summary) => logs.push(`${tag}:${summary}`)
+    }
+  );
+  const pauseCallsBeforeAdmit = vid._stats().pauseCalls;
+  let replaceTrackCalls = 0;
+  const liveSender = {
+    track: prep.videoTrack,
+    async replaceTrack() {
+      replaceTrackCalls += 1;
+    }
+  };
+
+  // Simulate 7.2s cross-border handshake/waiting room -> video drifts to ~1.83s at 0.25x
+  vid.advanceClock(7.2);
+  assert.ok(vid.currentTime >= 1.8, `Expected drift >= 1.8s, got ${vid.currentTime}s`);
+
+  const order = [];
+  const sentPackets = [];
+  const ctrl = createRealtimeProtocolController({
+    sourceMode: "loopback",
+    prerollFrames: 0,
+    deferStartUntilAdmittedReady: true,
+    sendJson: (p) => {
+      order.push(`send:${p.type}`);
+      sentPackets.push(p);
+    },
+    closeTransport: () => {},
+    onAdmitted: async () => {
+      order.push("align:start");
+      await prep.startPlaybackOnAdmitted(liveSender);
+      order.push(`align:done:t=${vid.currentTime.toFixed(2)}:rate=${vid.playbackRate.toFixed(2)}`);
+    },
+    setTimer: () => 1,
+    clearTimer: () => {}
+  });
+
+  ctrl.onDataChannelOpen();
+  ctrl.onDataChannelMessage(JSON.stringify({ type: "session.admitted" }));
+  // Wait for deferred admitted alignment (seeked fallback <= 160ms)
+  await new Promise((r) => setTimeout(r, 210));
+
+  assert.equal(vid.currentTime, 0, "Drifted loopback must align cleanly back to t=0.00s");
+  assert.equal(vid.playbackRate, 1.0, "Playback rate must be restored to 1.0x before slr.start");
+  assert.equal(vid.paused, false, "Video must stay playing (never paused)");
+  assert.equal(vid._stats().pauseCalls, pauseCallsBeforeAdmit, "Must execute ZERO pause() calls during alignment");
+  assert.equal(replaceTrackCalls, 0, "Must execute ZERO replaceTrack() calls when track is live");
+  assert.deepEqual(order, ["align:start", "align:done:t=0.00:rate=1.00", "send:slr.start"]);
+  assert.equal(sentPackets.length, 1);
+  assert.equal(sentPackets[0].type, "slr.start");
+  assert.equal("preroll_frames" in sentPackets[0], false, "Loopback 0.00s alignment must omit slow-mo preroll_frames");
+  assert.ok(logs.some((l) => l.startsWith("media.admitted_aligned_zero:")));
+});
+
+// 27. NEW v1.4.9 Test: Conservative 900k SDP Bitrate Hints + ?rtcStable=0 / ?rtcFps=30 A/B Overrides
+test("v1.4.9 applyVideoBitrateHintsToSdp injects min=300/start=750/max=900 on primary video codecs only and supports ?rtcStable=0 / ?rtcFps=30", () => {
+  assert.deepEqual(SDP_BITRATE_HINTS_900K, { minKbps: 300, startKbps: 750, maxKbps: 900 });
+  const answer = [
+    "v=0",
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+    "a=mid:0",
+    "a=rtpmap:111 opus/48000/2",
+    "a=fmtp:111 minptime=10;useinbandfec=1",
+    "m=video 9 UDP/TLS/RTP/SAVPF 96 97 102",
+    "a=mid:1",
+    "a=rtpmap:96 VP8/90000",
+    "a=rtpmap:97 rtx/90000",
+    "a=fmtp:97 apt=96",
+    "a=rtpmap:102 H264/90000",
+    "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1",
+    ""
+  ].join("\r\n");
+
+  const res = applyVideoBitrateHintsToSdp(answer, SDP_BITRATE_HINTS_900K);
+  assert.equal(res.modified, true);
+  assert.deepEqual(res.payloadTypes, ["96/VP8", "102/H264"]);
+  assert.match(res.sdp, /a=fmtp:96 x-google-min-bitrate=300;x-google-start-bitrate=750;x-google-max-bitrate=900/);
+  assert.match(res.sdp, /a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;x-google-min-bitrate=300;x-google-start-bitrate=750;x-google-max-bitrate=900/);
+  assert.ok(!/a=fmtp:111 .*x-google/.test(res.sdp));
+  assert.ok(!/a=fmtp:97 .*x-google/.test(res.sdp));
+  assert.equal(applyVideoBitrateHintsToSdp(res.sdp).modified, false);
+
+  assert.equal(isStableVideoProfileEnabled("?rtcStable=0"), false);
+  assert.equal(isStableVideoProfileEnabled("?foo=1"), true);
+  assert.equal(resolveRealtimeTargetFps("15", ""), 15);
+  assert.equal(resolveRealtimeTargetFps("30", ""), 30);
+  assert.equal(resolveRealtimeTargetFps("15", "?rtcFps=30"), 30);
+  assert.equal(resolveRealtimeTargetFps("30", "?rtcFps=15"), 15);
+  assert.equal(resolveRealtimeTargetFps(null, ""), 15);
+});
+
+// 28. NEW v1.4.9 Test: 15fps Watchdog Uses Proportional 8fps Starvation Floor (Zero False Reopen at Healthy 14-15fps)
+test("v1.4.9 15fps watchdog does not falsely trigger bandwidth starvation reopen at 14fps under lim=bandwidth", async () => {
+  let reopenCount = 0;
+  let pollIdx = 0;
+  const sender = {
+    track: { id: "t15", kind: "video", readyState: "live", muted: false, enabled: true },
+    _params: {
+      degradationPreference: "maintain-resolution",
+      encodings: [{ active: true, maxBitrate: 900_000, maxFramerate: 15, scaleResolutionDownBy: 1.0 }]
+    },
+    getParameters() {
+      return JSON.parse(JSON.stringify(this._params));
+    },
+    async setParameters(next) {
+      this._params = JSON.parse(JSON.stringify(next));
+    }
+  };
+  const pc = {
+    getTransceivers: () => [],
+    async getStats() {
+      pollIdx += 1;
+      return new Map([
+        [
+          "v1",
+          {
+            id: "v1",
+            type: "outbound-rtp",
+            timestamp: 1000 + pollIdx * 1500,
+            mid: "1",
+            kind: "video",
+            framesEncoded: pollIdx * 21,
+            framesSent: pollIdx * 21,
+            bytesSent: pollIdx * 75_000, // ~400 kbps
+            frameWidth: 640,
+            frameHeight: 360,
+            framesPerSecond: 14.2,
+            qualityLimitationReason: "bandwidth"
+          }
+        ]
+      ]);
+    }
+  };
+
+  const wd = createOutboundFramesWatchdog({
+    pc,
+    sender,
+    track: sender.track,
+    sourceVideoWidth: 640,
+    targetFps: 15,
+    allowAutoReopen: true,
+    autoRetryCount: 0,
+    getClipProgressRatio: () => 0.25,
+    onBandwidthAutoReopen: async () => {
+      reopenCount += 1;
+    },
+    setTimer: () => 1,
+    clearTimer: () => {},
+    setTick: () => 2,
+    clearTick: () => {}
+  });
+
+  await wd.pollOnce();
+  await wd.pollOnce();
+  await wd.pollOnce();
+  await wd.pollOnce();
+  assert.equal(reopenCount, 0, "Healthy 640x360 @ 14.2fps (~400kbps) must NOT trigger starvation reopen in 15fps mode");
+  assert.equal(sender.getParameters().encodings[0].maxFramerate, 15, "Stage-1 clamp must keep maxFramerate=15");
+  wd.stop();
 });

@@ -197,7 +197,7 @@
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Mints a 60-second <code>s8k_cs_...</code> secret (default <code>iris.5.gaze</code> + <code>continuous: true</code>), locks <code>maintain-resolution</code> (<code>640×360</code>, <code>maxBitrate: 900 kbps</code>, <code>contentHint: "detail"</code>), sends <code>slr.start</code> with <code>preroll_frames: 30</code>, drains <code>1.2s</code> after clip end before <code>slr.stop</code>, and includes bounded <code>1/1</code> bandwidth auto-recovery.
+            Mints a 60-second <code>s8k_cs_...</code> secret (default <code>iris.5.gaze</code> · <code>15 fps</code> high-clarity handshape · single-utterance ER full-context default), locks <code>maintain-resolution</code> (<code>640×360</code>, <code>maxBitrate: 900 kbps</code>, <code>contentHint: "detail"</code>), aligns loopback playback cleanly to <code>0.00s @ 1.0x</code> before <code>slr.start</code>, drains <code>1.2s</code> after clip end, and includes bounded <code>1/1</code> bandwidth auto-recovery.
           </p>
 
           <div class="live-mode-split">
@@ -248,15 +248,25 @@
                 </small>
               </div>
 
+              <div class="loopback-picker-group">
+                <label for="webrtc-fps-select" class="loopback-picker-label">
+                  WebRTC Frame Rate (<code>slr.fps</code> + <code>captureStream</code>):
+                </label>
+                <select id="webrtc-fps-select" aria-label="Select WebRTC streaming frame rate">
+                  <option value="15" selected>15 fps · High-Clarity Handshape Default (2× bits/frame under 300–500 kbps)</option>
+                  <option value="30">30 fps · Standard (requires ≥700 kbps uplink)</option>
+                </select>
+              </div>
+
               <label class="loopback-continuous-toggle" for="webrtc-continuous-checkbox">
-                <input type="checkbox" id="webrtc-continuous-checkbox" checked />
+                <input type="checkbox" id="webrtc-continuous-checkbox" />
                 <span>
-                  <strong>Multi-Sentence Continuous Mode</strong> (<code>continuous: true</code> · locks every sentence across pauses, $0 extra fee)
+                  <strong>Multi-Sentence Continuous Mode</strong> (<code>continuous: true</code> · off by default for full-context ER red flags; enable for long multi-sentence clips, $0 extra)
                 </span>
               </label>
 
               <div id="loopback-cost-estimate" class="loopback-cost-note" aria-live="polite">
-                Est. WebRTC cost (28s): ~$0.28 (1.12 credits) on iris.5.gaze · Continuous ON · ≤60s guardrail
+                Est. WebRTC cost (28s): ~$0.28 (1.12 credits) on iris.5.gaze @ 15fps · Single-Utterance ER Default · ≤60s guardrail
               </div>
 
               <button type="button" id="start-loopback-btn" class="btn btn-outline">
