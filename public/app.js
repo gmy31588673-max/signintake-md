@@ -1,4 +1,4 @@
-// SignIntake MD — Main Frontend Controller (v1.4.9 High-BPP 15fps Single-Utterance Default, SDP 300/750/900 Bitrate Grafting, Admitted 0.0s Rewind+Rebind, QP Telemetry & ?rtcStable=0 A/B Switch)
+// SignIntake MD — Main Frontend Controller (v1.5.0 Verified 30fps Multi-Sentence Continuous Default, SDP 300/750/900 Bitrate Grafting, Admitted 0.0s Rewind+Rebind, Adaptive 480p High-BPP Guard & ?rtcStable=0 A/B Switch)
 //
 // Root-cause fixes verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime §2)
 // and line-by-line diff against v1.4:
@@ -33,8 +33,8 @@ export const LOOPBACK_CLIP_PATH = "/clips/cdc-emergency-redflags-28s.mp4";
 export const MAX_LOOPBACK_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 export const MAX_LOOPBACK_DURATION_SEC = 60; // Hard 60s fuse before token minting
 export const DEFAULT_REALTIME_MODEL = "iris.5.gaze";
-export const DEFAULT_LOOPBACK_CONTINUOUS = false; // v1.4.9 default OFF: global full-clip context prevents early low-bitrate segment lock-in
-export const DEFAULT_WEBRTC_FPS = 15; // v1.4.9 synchronized 15fps across captureStream(15), slr.fps:15, and sender maxFramerate:15 (2x bits/frame)
+export const DEFAULT_LOOPBACK_CONTINUOUS = true; // v1.5.0 default ON: multi-sentence continuous decoding across pauses ($0 extra fee)
+export const DEFAULT_WEBRTC_FPS = 30; // v1.5.0 synchronized 30fps across captureStream(30), slr.fps:30, and sender maxFramerate:30
 export const BASELINE_WEBRTC_FPS = 30; // Used only when ?rtcStable=0 A/B baseline reverts to v1.4.6 30fps
 export const DEFAULT_TAIL_DRAIN_MS = 1_200; // 1.2s post-ended frame & sign-hold flush before slr.stop
 export const DEFAULT_PREROLL_FRAMES = 0; // v1.4.9 admitted -> 0.0s reset + play-then-recapture -> preroll_frames: 0
@@ -275,7 +275,6 @@ export function resolveWebRtcRuntimeConfig(
         ...(degradeMode === "browser-default"
           ? ["degradationPreference_and_adaptive_480p"]
           : []),
-        ...(fps === 30 ? ["fps_15_downstep_reverted_to_30"] : []),
         "admitted_reset_to_0s_and_preroll_0_reverted_to_preroll_30",
         "stage1_stage2_bandwidth_self_rescue"
       ];
@@ -307,7 +306,7 @@ export function resolveWebRtcRuntimeConfig(
 }
 
 // Builds `/api/realtime-token` POST body aligned with untouched backend `api/realtime-token.js`.
-// v1.4.9 defaults: `model: "iris.5.gaze"`, `fps: 15`, `continuous: false` (backend omits `slr.continuous` and `Sign-Speak-Beta` when false).
+// v1.5.0 defaults: `model: "iris.5.gaze"`, `fps: 30`, `continuous: true` (`Sign-Speak-Beta: slr-continuous`).
 export function buildRealtimeTokenRequestPayload({
   requestedModel = DEFAULT_REALTIME_MODEL,
   fps = DEFAULT_WEBRTC_FPS,
@@ -316,7 +315,7 @@ export function buildRealtimeTokenRequestPayload({
   const est = estimateRealtimeWebRtcCost(0, requestedModel || DEFAULT_REALTIME_MODEL);
   return {
     model: est.effectiveModel,
-    fps: fps === 30 ? 30 : 15,
+    fps: fps === 15 ? 15 : 30,
     continuous: Boolean(continuous)
   };
 }
@@ -1333,7 +1332,7 @@ function refreshLoopbackSelectorUI() {
       costBox.textContent = `${srcNote} · Est. WebRTC cost: ~$${est.usdFormatted} (${
         est.creditsFormatted
       } credits) on ${est.effectiveModel} · ${rtCfg.fps} fps · Continuous ${
-        contOn ? "ON ($0 extra)" : "OFF (Full-Clip Default)"
+        contOn ? "ON ($0 extra)" : "OFF (Single-Utterance)"
       }${abTag} · ≤60s guardrail`;
     } else {
       costBox.textContent = `Local clip selected (${(desc.fileSizeBytes / (1024 * 1024)).toFixed(
@@ -2079,7 +2078,7 @@ async function handleTranslateUploadedFile() {
   }
 }
 
-// 9. Live WebRTC Streaming (v1.4.9: 15fps 3-Way Sync + Single-Utterance Default + SDP 300/750/900 Bitrate Grafting + Admitted 0.0s Rewind & Rebind + QP/BWE Telemetry + ?rtcStable=0 A/B Switch)
+// 9. Live WebRTC Streaming (v1.5.0: 30fps 3-Way Sync + Multi-Sentence Continuous Default + SDP 300/750/900 Bitrate Grafting + Admitted 0.0s Rewind & Rebind + QP/BWE Telemetry + ?rtcStable=0 A/B Switch)
 export function inspectVideoElementVisibility(video, { autoUnhide = true } = {}) {
   if (!video) {
     return {
@@ -2156,7 +2155,7 @@ export function captureVideoElementStream(
     );
   }
 
-  const resolvedFps = fps === 30 ? 30 : 15;
+  const resolvedFps = fps === 15 ? 15 : 30;
   const stream =
     typeof video.captureStream === "function"
       ? video.captureStream(resolvedFps)
@@ -3562,7 +3561,7 @@ export function createBandwidthDegradationMonitor({
           frameHeight: fh || null,
           reason: snap.qualityLimitationReason || "resolution_downscale",
           measuredBitrateKbps: refKbps,
-          message: `WebRTC Uplink Degraded (${metricTag}): Auto-reopening once (${nextAttempt}/${maxAutoRetries} max) from 0.0s with stabilized 15fps profile...`
+          message: `WebRTC Uplink Degraded (${metricTag}): Auto-reopening once (${nextAttempt}/${maxAutoRetries} max) from 0.0s with stabilized ${sessionFps}fps profile...`
         });
         await onStage2AutoReopen({
           snap,
@@ -4123,7 +4122,7 @@ export async function prepareLoopbackMediaStream(
     }
   } = {}
 ) {
-  const sessionFps = fps === 30 ? 30 : 15;
+  const sessionFps = fps === 15 ? 15 : 30;
   const vis = inspectVideoElementVisibility(video, { autoUnhide: true });
   logMediaNote(
     "media.visibility",
@@ -4266,7 +4265,7 @@ export async function prepareLoopbackMediaStream(
   const dimLabel = rawW && rawH ? `${rawW}x${rawH}, ` : "";
   logMediaNote(
     "media.captured_after_play",
-    `v1.4.9 play() -> captureStream(${sessionFps}) (${dimLabel}${actualDuration.toFixed(
+    `v1.5.0 play() -> captureStream(${sessionFps}) (${dimLabel}${actualDuration.toFixed(
       1
     )}s, rs=${video.readyState}, paused=${Boolean(video.paused)}, rate=${Number(
       video.playbackRate || 1
@@ -4480,9 +4479,9 @@ async function startRealtimeWebRtcSession(
   }
 
   appendUiDiagLine(
-    `[+0.00s] SYS · session.init · v1.4.9 mode=${controllerMode} attempt=${
+    `[+0.00s] SYS · session.init · v1.5.0 continuous=${continuousChecked} fps=${sessionFps} mode=${controllerMode} attempt=${
       autoRetryAttempt + 1
-    } continuous=${continuousChecked} ${runtimeCfg.summary}${
+    } ${runtimeCfg.summary}${
       runtimeCfg.disabledFeatures.length
         ? ` disabled=[${runtimeCfg.disabledFeatures.join(",")}]`
         : ""
