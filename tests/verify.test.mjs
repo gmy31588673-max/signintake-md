@@ -1,4 +1,4 @@
-// Automated verification suite for SignIntake MD (v1.4.6 Triage Extractor Live Red-Flag Quartet & Continuous WebRTC)
+// Automated verification suite for SignIntake MD (v1.4.7 Triage Extractor Live Red-Flag Quartet & Continuous WebRTC)
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -170,7 +170,7 @@ function createMockVideoElement({
 }
 
 // 1. CDC Emergency Reference Texts (Sample 1 offline fallback & qo9CbXNvNRw variants with separated confusion + wake deficit)
-test("v1.4.6 CDC Emergency Reference texts extract all distinct red flags without double-counting chest pain", () => {
+test("v1.4.7 CDC Emergency Reference texts extract all distinct red flags without double-counting chest pain", () => {
   const sample1Res = extractStructuredTriage(PUBLIC_DOMAIN_ASL_SAMPLES[0].demoResult.text, 8);
   assert.equal(sample1Res.redFlags.length, 5);
   assert.match(sample1Res.chiefComplaint.value, /Respiratory Distress/i);
@@ -187,7 +187,7 @@ test("v1.4.6 CDC Emergency Reference texts extract all distinct red flags withou
 });
 
 // 2. Expanded P0 High-Acuity Red Flags
-test("v1.4.6 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airway Anaphylaxis, and Severe Bleeding", () => {
+test("v1.4.7 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airway Anaphylaxis, and Severe Bleeding", () => {
   const strokeRes = extractStructuredTriage(
     "Patient developed sudden face drooping, arm weakness, numbness, and slurred speech for 20 minutes.",
     null
@@ -214,7 +214,7 @@ test("v1.4.6 P0 emergency lexicon detects Stroke FAST, Seizure/Concussion, Airwa
 });
 
 // 3. Expanded P1 Chief Complaints (Stress/Anxiety -> Headache + Stomach Ache) & P2 History
-test("v1.4.6 P1 & P2 lexicon extracts multi-sentence stress/anxiety headache + stomach ache with zero false red flags", () => {
+test("v1.4.7 P1 & P2 lexicon extracts multi-sentence stress/anxiety headache + stomach ache with zero false red flags", () => {
   const stressMultiSentence = extractStructuredTriage(
     "This is a time when adults and children may feel anxious, angry, sad, or overwhelmed. How can you help? Stress can cause headaches and stomach aches.",
     4
@@ -233,7 +233,7 @@ test("v1.4.6 P1 & P2 lexicon extracts multi-sentence stress/anxiety headache + s
 });
 
 // 4. Clause-Level Coordinated Negation & Post-Position ASL Negation
-test("v1.4.6 negation guardrail blocks coordinated list negations and post-position none/gone/resolved while preserving affirmative resets", () => {
+test("v1.4.7 negation guardrail blocks coordinated list negations and post-position none/gone/resolved while preserving affirmative resets", () => {
   const coordinated =
     "Patient has a dry cough, but no fever, chest pain, shortness of breath, dizziness, numbness, seizures, or vomiting. Allergies: none. Headache: gone. Bleeding resolved.";
   const res = extractStructuredTriage(coordinated, null);
@@ -249,7 +249,7 @@ test("v1.4.6 negation guardrail blocks coordinated list negations and post-posit
 });
 
 // 5. Sample 3 Zero-Symptom Control Check
-test("v1.4.6 Sample 3 zero-symptom control clip raises zero red flags and zero hallucinated complaints", () => {
+test("v1.4.7 Sample 3 zero-symptom control clip raises zero red flags and zero hallucinated complaints", () => {
   const handwashing = PUBLIC_DOMAIN_ASL_SAMPLES[2].demoResult.text;
   const res = extractStructuredTriage(handwashing, null);
   assert.equal(res.redFlags.length, 0);
@@ -259,7 +259,7 @@ test("v1.4.6 Sample 3 zero-symptom control clip raises zero red flags and zero h
 });
 
 // 6. Loopback Clip Selector & Guardrails
-test("v1.4.6 Loopback selector resolves Sample 1/2/3 and validates Local Unseen File size/duration fuses & cost estimates", () => {
+test("v1.4.7 Loopback selector resolves Sample 1/2/3 and validates Local Unseen File size/duration fuses & cost estimates", () => {
   assert.deepEqual(Object.keys(LOOPBACK_SOURCES), [
     "sample-1",
     "sample-2",
@@ -286,7 +286,7 @@ test("v1.4.6 Loopback selector resolves Sample 1/2/3 and validates Local Unseen 
 });
 
 // 7. Continuous Mode Token Request Payload + Backend `Sign-Speak-Beta: slr-continuous` End-to-End Verification
-test("v1.4.6 defaults to iris.5.gaze + continuous:true, upgrades glimpse->glance, and backend /api/realtime-token sends Sign-Speak-Beta: slr-continuous header", async () => {
+test("v1.4.7 defaults to iris.5.gaze + continuous:true, upgrades glimpse->glance, and backend /api/realtime-token sends Sign-Speak-Beta: slr-continuous header", async () => {
   assert.equal(DEFAULT_REALTIME_MODEL, "iris.5.gaze");
   assert.equal(DEFAULT_LOOPBACK_CONTINUOUS, true);
 
@@ -353,7 +353,7 @@ test("v1.4.6 defaults to iris.5.gaze + continuous:true, upgrades glimpse->glance
 });
 
 // 8. `slr.start` sends `preroll_frames: 30` + unique top-level `event_id`
-test("v1.4.6 slr.start carries top-level unique event_id and preroll_frames:30 while slr.stop carries unique event_id and handles multi-segment continuous deltas", () => {
+test("v1.4.7 slr.start carries top-level unique event_id and preroll_frames:30 while slr.stop carries unique event_id and handles multi-segment continuous deltas", () => {
   assert.equal(DEFAULT_PREROLL_FRAMES, 30);
   const sentPackets = [];
   const updates = [];
@@ -412,7 +412,7 @@ test("v1.4.6 slr.start carries top-level unique event_id and preroll_frames:30 w
 });
 
 // 9. 1.2s (`1200ms`) `ended` Tail Drain Before `slr.stop` + Single-Stop Idempotency
-test("v1.4.6 scheduleTailDrainStop waits 1200ms after ended before sending slr.stop and guarantees single-stop idempotency on manual stop, source switch, or timeout", () => {
+test("v1.4.7 scheduleTailDrainStop waits 1200ms after ended before sending slr.stop and guarantees single-stop idempotency on manual stop, source switch, or timeout", () => {
   assert.equal(DEFAULT_TAIL_DRAIN_MS, 1200);
 
   const timersA = new Map();
@@ -468,7 +468,7 @@ test("v1.4.6 scheduleTailDrainStop waits 1200ms after ended before sending slr.s
 });
 
 // 10. Secret Redaction
-test("v1.4.6 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets", () => {
+test("v1.4.7 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets", () => {
   const clean = redactSecretsInDiagText(
     "s8k_sk_SECRET123 and s8k_cs_CLIENT456 Bearer s8k_cs_CLIENT456"
   );
@@ -478,7 +478,7 @@ test("v1.4.6 diagnostics logger scrubs all s8k_sk_ / s8k_cs_ / Bearer secrets", 
 });
 
 // 11. Video Visibility & `await video.play()` BEFORE `video.captureStream(30)`
-test("v1.4.6 preserves video visibility check and executes video.play() BEFORE video.captureStream(30) with zero seek", async () => {
+test("v1.4.7 preserves video visibility check and executes video.play() BEFORE video.captureStream(30) with zero seek", async () => {
   const zeroSizeVideo = createMockVideoElement({ rectWidth: 0, rectHeight: 0 });
   assert.equal(inspectVideoElementVisibility(zeroSizeVideo).visible, false);
 
@@ -502,7 +502,7 @@ test("v1.4.6 preserves video visibility check and executes video.play() BEFORE v
 });
 
 // 12. `pc.addTransceiver("audio")` BEFORE `m=video` (`sendonly` + active encodings)
-test("v1.4.6 preserves audio-before-video SDP transceiver order, direction=sendonly, and active encodings", async () => {
+test("v1.4.7 preserves audio-before-video SDP transceiver order, direction=sendonly, and active encodings", async () => {
   const operations = [];
   const transceivers = [];
   const senders = [];
@@ -549,7 +549,7 @@ test("v1.4.6 preserves audio-before-video SDP transceiver order, direction=sendo
 });
 
 // 13. Multi-Entry `outbound-rtp` Enumeration & Pipeline Probe
-test("v1.4.6 preserves per-entry outbound-rtp enumeration without false-zeroing on audio mid=0 and tracks currentTime delta", async () => {
+test("v1.4.7 preserves per-entry outbound-rtp enumeration without false-zeroing on audio mid=0 and tracks currentTime delta", async () => {
   const mockPc = {
     getTransceivers: () => [],
     async getStats() {
@@ -573,7 +573,7 @@ test("v1.4.6 preserves per-entry outbound-rtp enumeration without false-zeroing 
 });
 
 // 14. 3s Watchdog `replaceTrack` Auto-Recovery
-test("v1.4.6 preserves 3s framesSent=0 replaceTrack() recovery", async () => {
+test("v1.4.7 preserves 3s framesSent=0 replaceTrack() recovery", async () => {
   let frames = 0;
   const sender = {
     track: { id: "t0", readyState: "live", muted: true, enabled: true },
@@ -627,8 +627,8 @@ test("API handlers degrade cleanly to transparent Demo Mode when SIGN_SPEAK_API_
   assert.equal(rRt.statusCode, 503);
 });
 
-// 16. NEW v1.4.6 Regression Test: Exact Live Continuous `iris.5.gaze` Sample 1 Transcript -> EXACTLY 4 Independent Red Flags & Zero Invented "Chest"
-test("v1.4.6 extracts EXACTLY 4 independent red flags from live Sample 1 continuous gaze transcript without inventing chest location or merging confusion & difficulty waking up", () => {
+// 16. NEW v1.4.7 Regression Test: Exact Live Continuous `iris.5.gaze` Sample 1 Transcript -> EXACTLY 4 Independent Red Flags & Zero Invented "Chest"
+test("v1.4.7 extracts EXACTLY 4 independent red flags from live Sample 1 continuous gaze transcript without inventing chest location or merging confusion & difficulty waking up", () => {
   const liveSample1GazeTranscript =
     "What is an emergency? is when you are having trouble breathing or shortness of breath. Another emergency is when you are experiencing persistent pressure or pain, or confusion that is not like your normal self, or when you have difficulty waking up.";
 
@@ -651,8 +651,8 @@ test("v1.4.6 extracts EXACTLY 4 independent red flags from live Sample 1 continu
   assert.equal(res.negatedFindings.length, 0, "'not like your normal self' must NOT create a false negated finding");
 });
 
-// 17. NEW v1.4.6 Regression Test: Zero False Alarms on Negated Phrases, Benign `blood pressure` / `peer pressure`, Stress/Anxiety & Sample 3 Handwashing
-test("v1.4.6 blocks negated difficulty waking/pressure-or-pain and raises 0 red flags on blood pressure, peer/work pressure, stress/anxiety, and handwashing", () => {
+// 17. NEW v1.4.7 Regression Test: Zero False Alarms on Negated Phrases, Benign `blood pressure` / `peer pressure`, Stress/Anxiety & Sample 3 Handwashing
+test("v1.4.7 blocks negated difficulty waking/pressure-or-pain and raises 0 red flags on blood pressure, peer/work pressure, stress/anxiety, and handwashing", () => {
   // 1. Negated new red flags -> 0 red flags
   const negRes = extractStructuredTriage(
     "Patient has no difficulty waking up, no pressure or pain, and denies confusion or trouble breathing. Difficulty waking up: none. Persistent pressure or pain: gone.",
@@ -691,4 +691,159 @@ test("v1.4.6 blocks negated difficulty waking/pressure-or-pain and raises 0 red 
   const sample3Res = extractStructuredTriage(PUBLIC_DOMAIN_ASL_SAMPLES[2].demoResult.text, null);
   assert.equal(sample3Res.redFlags.length, 0);
   assert.equal(sample3Res.chiefComplaint.extracted, false);
+});
+
+// 18. NEW v1.4.7 Contrast Regression Test: v1.4.4 Correct 4-Red-Flag Transcripts (Dyspnea + Chest Pain + Confusion + Blue Lips) -> Strictly 4 Red Flags, Zero Double-Counting
+test("v1.4.7 preserves exact 4 red flags on v1.4.4-style Sample 1 transcripts (breathing + chest pain/pressure + confusion + blue lips) with zero double-counting and keeps Sample 3 100% clean", () => {
+  const v144Variants = [
+    // Classic v1.4.4 4-sign recognition
+    "Emergency warning signs include trouble breathing or shortness of breath, persistent chest pain or pressure, new confusion, and bluish lips or face.",
+    // Non-overlapping chest pain + persistent pressure in same sentence (caught & fixed in Iteration 2: must NOT double-count as 5!)
+    "Seek emergency medical care if you have difficulty breathing, chest pain or persistent pressure, confusion, or blue lips.",
+    // Auxiliary progressive cyanosis ("lips are turning blue") + "chest is hurting" (caught & fixed in Iteration 3!)
+    "Call 911 right away if you have shortness of breath, your chest is hurting with persistent pressure, sudden confusion, or your lips are turning blue.",
+    // Updated CDC cyanosis phrasing ("pale, gray, or blue-colored skin, lips, or nail beds")
+    "Warning signs include trouble breathing, persistent pain or pressure in the chest, new confusion, and pale, gray, or blue-colored skin, lips, or nail beds.",
+    // Prepositional cyanosis ("blue around the lips")
+    "Emergency signs are difficulty breathing, ongoing pain in your chest, confusion, and blue around the lips."
+  ];
+
+  for (const text of v144Variants) {
+    const r = extractStructuredTriage(text, null);
+    assert.equal(
+      r.redFlags.length,
+      4,
+      `Expected EXACTLY 4 red flags on v1.4.4 variant "${text}", got ${r.redFlags.length}: ${JSON.stringify(r.redFlags)}`
+    );
+    assert.ok(r.redFlags.some((x) => /Respiratory Distress \/ Dyspnea/i.test(x)));
+    assert.ok(r.redFlags.some((x) => /Chest Pain \/ Thoracic Pressure/i.test(x)));
+    assert.ok(r.redFlags.some((x) => /Altered Mental Status \/ Confusion/i.test(x)));
+    assert.ok(r.redFlags.some((x) => /Cyanosis/i.test(x)));
+    assert.ok(
+      !r.redFlags.some((x) => /^Persistent Pressure or Pain \(/i.test(x)),
+      "Generic Persistent Pressure or Pain must be suppressed when Chest Pain is already extracted"
+    );
+  }
+
+  // Pronoun-object arousal deficit ("unable to wake them up")
+  const wakePronoun = extractStructuredTriage("Patient is confused and family is unable to wake them up.", null);
+  assert.equal(wakePronoun.redFlags.length, 2);
+
+  // Sample 3 Handwashing: 0 red flags, 0 symptoms, AND 0 fake symptom bodyLocation or 20s duration!
+  const s3 = extractStructuredTriage(PUBLIC_DOMAIN_ASL_SAMPLES[2].demoResult.text, null);
+  assert.equal(s3.redFlags.length, 0);
+  assert.equal(s3.chiefComplaint.extracted, false);
+  assert.equal(s3.bodyLocation.extracted, false);
+  assert.equal(s3.durationOnset.extracted, false);
+});
+
+// 19. NEW v1.4.7 Live Sample 1 Regression: Exact Live Transcript (`feel confused (which is not like before), or have a hard time waking up`) + All Comparative Idioms & `not acting like self` Positive Signal
+test("v1.4.7 extracts EXACTLY 4 red flags with 0 false pertinent negatives on live v1.4.6 transcript (which is not like before + hard time waking up) and all Guidance B/C comparative & behavioral variants", () => {
+  // ① Exact live transcript that failed in v1.4.6
+  const liveV146Transcript =
+    "What is an emergency? An emergency is when you have difficulty breathing or shortness of breath. It is also an emergency if you have constant chest pressure or pain, feel confused (which is not like before), or have a hard time waking up.";
+
+  const liveRes = extractStructuredTriage(liveV146Transcript, null);
+  assert.equal(
+    liveRes.redFlags.length,
+    4,
+    `Expected 4 red flags on live v1.4.6 transcript, got: ${JSON.stringify(liveRes.redFlags)}`
+  );
+  assert.equal(
+    liveRes.negatedFindings.length,
+    0,
+    `Expected 0 negatedFindings, got: ${JSON.stringify(liveRes.negatedFindings)}`
+  );
+  assert.match(liveRes.redFlags[0], /Respiratory Distress \/ Dyspnea \("difficulty breathing"\)/i);
+  assert.match(
+    liveRes.redFlags[1],
+    /Chest Pain \/ Thoracic Pressure \("constant chest pressure or pain"\)/i
+  );
+  assert.match(liveRes.redFlags[2], /Altered Mental Status \/ Confusion \("confused"\)/i);
+  assert.match(
+    liveRes.redFlags[3],
+    /Difficulty Waking \/ Inability to Stay Awake \("hard time waking up"\)/i
+  );
+
+  // Guidance B comparative variants (`not like before`, `not like usual`, `not like normal`, `not like oneself`, `not like yourself`, `not like my normal self`, plus non-like relative/dash clauses)
+  const comparativeFourFlagCases = [
+    "Emergency signs: hard to breathe, chest pressure, confused which is not like usual, or have a hard time waking up.",
+    "Seek care if you have shortness of breath, pressure in the chest, confusion (not like yourself), or trouble waking.",
+    "Warning signs: trouble breathing, constant pain, feeling confused that is not like normal, or can't wake.",
+    "Get help for difficulty breathing, pressure or pain, confusion which is not like oneself, or unable to wake.",
+    "Call 911 if you have hard time breathing, persistent pain, feel confused not like my normal self, or hard time staying awake.",
+    "Emergency signs include difficult to breathe, chest feels heavy, feel confused - not normal - or difficult to wake up."
+  ];
+
+  for (const sentence of comparativeFourFlagCases) {
+    const r = extractStructuredTriage(sentence, null);
+    assert.equal(
+      r.redFlags.length,
+      4,
+      `Expected 4 red flags for "${sentence}", got ${r.redFlags.length}: ${JSON.stringify(r.redFlags)}`
+    );
+    assert.equal(r.negatedFindings.length, 0);
+  }
+
+  // Guidance B & C: `not acting like self` / `not acting like yourself` / `not like your normal self` / `not acting normal` as standalone POSITIVE confusion signal (counted separately from waking deficit!)
+  const behavioralConfusionCases = [
+    "Emergency warning signs: difficulty breathing, chest pain, not acting like self, and difficulty staying awake.",
+    "Seek urgent care for trouble breathing, pressure or pain, not acting like yourself, or cannot wake.",
+    "Warning signs: shortness of breath, constant pain, acting not like your normal self, or hard time waking.",
+    "Emergency signs: hard to breathe, pressure in the chest, not acting normal, or trouble waking up."
+  ];
+
+  for (const sentence of behavioralConfusionCases) {
+    const r = extractStructuredTriage(sentence, null);
+    assert.equal(
+      r.redFlags.length,
+      4,
+      `Expected 4 red flags on standalone behavioral confusion "${sentence}", got ${r.redFlags.length}: ${JSON.stringify(r.redFlags)}`
+    );
+    assert.ok(r.redFlags.some((x) => /Altered Mental Status \/ Confusion/i.test(x)));
+    assert.ok(r.redFlags.some((x) => /Difficulty Waking \/ Inability to Stay Awake/i.test(x)));
+  }
+});
+
+// 20. NEW v1.4.7 Matrix D Guardrails: True Negations (`no chest pain, not confused, no difficulty waking`), Handwashing, Stress/Anxiety (`feeling blue`, `staying awake late`, `peer pressure`), and Blood Pressure -> All 0 Red Flags
+test("v1.4.7 Matrix D guardrails enforce 0 red flags on true negations, handwashing, stress/anxiety idioms, and blood pressure contexts", () => {
+  // ② True negations (adjacent no / not / isn't / denies / without / do not have) -> 0 red flags
+  const trueNegCases = [
+    "no chest pain, not confused, no difficulty waking",
+    "Patient denies difficulty waking, without chest pain, and isn't confused.",
+    "You do not have difficulty waking up, and you have no pressure or pain and no shortness of breath.",
+    "Hard time waking up: none. Chest pressure: gone. Confusion: resolved."
+  ];
+  for (const sentence of trueNegCases) {
+    const r = extractStructuredTriage(sentence, null);
+    assert.equal(
+      r.redFlags.length,
+      0,
+      `True negation "${sentence}" must yield 0 red flags, got: ${JSON.stringify(r.redFlags)}`
+    );
+    assert.ok(r.negatedFindings.length >= 2);
+  }
+
+  // ③ Sample 3 Handwashing -> 0 red flags, 0 symptoms, 0 location, 0 duration
+  const handwashingRes = extractStructuredTriage(PUBLIC_DOMAIN_ASL_SAMPLES[2].demoResult.text, null);
+  assert.equal(handwashingRes.redFlags.length, 0);
+  assert.equal(handwashingRes.chiefComplaint.extracted, false);
+  assert.equal(handwashingRes.bodyLocation.extracted, false);
+  assert.equal(handwashingRes.durationOnset.extracted, false);
+
+  // ④ Stress & Anxiety multi-sentence (`feeling blue`, `staying awake late`, `peer pressure`, `constant pressure at work`) -> 0 red flags
+  const stressRes = extractStructuredTriage(
+    "This is a time when adults and children may feel anxious, angry, sad, feeling blue, or overwhelmed under peer pressure and constant pressure at work. Even when staying awake late worrying or waking up early, take breaks and connect with others.",
+    null
+  );
+  assert.equal(stressRes.redFlags.length, 0);
+  assert.equal(stressRes.chiefComplaint.extracted, false);
+
+  // ⑤ Blood pressure contexts (`blood pressure`, `high blood pressure`, `check your blood pressure`) -> 0 red flags
+  const bpRes = extractStructuredTriage(
+    "Please stay seated while we check your blood pressure. Patient reports high blood pressure history and normal blood pressure this morning.",
+    null
+  );
+  assert.equal(bpRes.redFlags.length, 0);
+  assert.equal(bpRes.clinicalContext.length, 1);
 });
