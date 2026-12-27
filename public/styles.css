@@ -1,4 +1,4 @@
-/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4.5 Release) */
+/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4.8 Release) */
 
 :root {
   --bg-page: #f3f6f9;
@@ -496,7 +496,7 @@ input[type="text"] {
   font-weight: 600;
 }
 
-/* v1.4.2 Live WebRTC Dual-Entry, Multi-Clip Selector, Handshake Strip & Event Log */
+/* Live WebRTC Dual-Entry, Multi-Clip Selector, Handshake Strip & Event Log */
 .live-mode-split {
   display: grid;
   grid-template-columns: 1fr 1.2fr;
@@ -676,7 +676,7 @@ input[type="text"] {
 
 .webrtc-diag-log {
   margin: 0;
-  max-height: 155px;
+  max-height: 175px;
   overflow-y: auto;
   background: #0f212c;
   color: #d9edf7;
@@ -698,6 +698,29 @@ input[type="text"] {
   font-size: 0.88rem;
   font-weight: 800;
   letter-spacing: 0.01em;
+}
+
+.webrtc-bandwidth-banner {
+  border-radius: 6px;
+  padding: 8px 12px;
+  font-size: 0.86rem;
+  font-weight: 700;
+  line-height: 1.4;
+  border: 1.5px solid var(--amber-demo-border);
+  background: var(--amber-demo-bg);
+  color: var(--amber-demo-ink);
+}
+
+.webrtc-bandwidth-banner.bw-latched {
+  border-color: var(--red-alert-border);
+  background: var(--red-alert-bg);
+  color: var(--red-alert-ink);
+}
+
+.webrtc-bandwidth-banner.bw-recovered {
+  border-color: var(--green-ok-border);
+  background: var(--green-ok-bg);
+  color: var(--green-ok-ink);
 }
 
 /* Buttons */

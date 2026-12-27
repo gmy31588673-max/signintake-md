@@ -197,7 +197,7 @@
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Mints a 60-second <code>s8k_cs_...</code> secret (default <code>iris.5.gaze</code> + <code>continuous: true</code>), starts <code>video.play()</code> before <code>video.captureStream(30)</code>, negotiates <code>m=audio</code> + <code>m=video (sendonly)</code>, sends <code>slr.start</code> with <code>preroll_frames: 30</code>, drains <code>1.2s</code> after clip end before <code>slr.stop</code>, and awaits <code>slr.transcript.done</code>.
+            Mints a 60-second <code>s8k_cs_...</code> secret (default <code>iris.5.gaze</code> + <code>continuous: true</code>), locks <code>maintain-resolution</code> (<code>640×360</code>, <code>maxBitrate: 900 kbps</code>, <code>contentHint: "detail"</code>), sends <code>slr.start</code> with <code>preroll_frames: 30</code>, drains <code>1.2s</code> after clip end before <code>slr.stop</code>, and includes bounded <code>1/1</code> bandwidth auto-recovery.
           </p>
 
           <div class="live-mode-split">
@@ -207,7 +207,7 @@
                 <span class="data-badge badge-neutral">Beta · Live Camera</span>
               </div>
               <p class="helper-note">
-                For native ASL signers with a physical webcam (<code>640×480 @ 30 fps</code>, auto-stops at 60s to protect quota).
+                For native ASL signers with a physical webcam (<code>640×480 @ 30 fps</code>, <code>maintain-resolution</code>, auto-stops at 60s to protect quota).
               </p>
               <button type="button" id="start-webcam-btn" class="btn btn-primary">
                 Start Live Webcam (Beta)
@@ -281,16 +281,16 @@
             </div>
           </div>
 
-          <!-- v1.4.5 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
+          <!-- v1.4.8 Raw DataChannel, Encoder & Outbound RTP Network Diagnostics Log (Zero Tokens / Keys Logged) -->
           <div id="webrtc-diag-panel" class="webrtc-diag-panel" role="region" aria-label="WebRTC DataChannel Event Diagnostics">
             <div class="webrtc-diag-header">
-              <span class="diag-label">sign-speak-events DataChannel &amp; RTP Frame Log (Zero Tokens Logged)</span>
+              <span class="diag-label">sign-speak-events DataChannel, Codec &amp; RTP Telemetry Log (Zero Tokens Logged)</span>
               <div class="webrtc-diag-actions">
                 <button type="button" id="copy-rtc-log-btn" class="btn-link">Copy Log</button>
                 <button type="button" id="clear-rtc-log-btn" class="btn-link">Clear</button>
               </div>
             </div>
-            <pre id="webrtc-diag-log" class="webrtc-diag-log" tabindex="0">Ready — DataChannel packets (event_id, session.admitted, slr.started, deltas, slr.transcript.done) and outbound RTP framesSent will appear here.</pre>
+            <pre id="webrtc-diag-log" class="webrtc-diag-log" tabindex="0">Ready — DataChannel packets, negotiated codec (VP8/H264), outbound bitrate/availBr/RTT/jitter/loss, qualityLimitationReason, and framesSent will appear here.</pre>
           </div>
         </div>
       </div>
@@ -300,6 +300,8 @@
         <div id="loopback-notice-banner" class="loopback-notice-banner hidden" role="status" aria-live="polite">
           Loopback Self-Test · CDC Public Domain · Not a live camera
         </div>
+
+        <div id="webrtc-bandwidth-banner" class="webrtc-bandwidth-banner hidden" role="status" aria-live="polite"></div>
 
         <div class="video-stage-topbar">
           <span id="video-stage-label" class="stage-tag">Patient ASL Video Feed</span>

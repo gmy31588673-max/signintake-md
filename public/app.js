@@ -1,4 +1,4 @@
-// SignIntake MD — Main Frontend Controller (v1.4.7 Multi-Sentence Continuous Mode, 1.2s Tail Drain & Preroll Fix)
+// SignIntake MD — Main Frontend Controller (v1.4.8 WebRTC 640x360 Bitrate/Resolution Lock, Full RTP/ICE Telemetry & Bounded 1/1 Self-Rescue)
 //
 // Root-cause fixes verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime §2)
 // and line-by-line diff against v1.4:
@@ -36,6 +36,40 @@ export const DEFAULT_REALTIME_MODEL = "iris.5.gaze";
 export const DEFAULT_LOOPBACK_CONTINUOUS = true;
 export const DEFAULT_TAIL_DRAIN_MS = 1_200; // 1.2s post-ended frame & sign-hold flush before slr.stop
 export const DEFAULT_PREROLL_FRAMES = 30; // 1.0s @ 30fps pre-slr.start frame inclusion
+export const PRE_ADMISSION_PLAYBACK_RATE = 0.25; // Slow crawl during SDP/admission handshake -> 1.0x on admitted (zero seek, zero double-IDR spike)
+
+// v1.4.8 WebRTC 640x360 ASL Handshape Stabilization & Bounded Self-Rescue Constants:
+export const DEFAULT_DEGRADATION_PREFERENCE = "maintain-resolution";
+export const DEFAULT_VIDEO_CONTENT_HINT = "detail";
+export const DEFAULT_VIDEO_MAX_BITRATE_BPS = 900_000; // 900 kbps primary 640x360@30fps ceiling (prevents GCC burst-overuse -> 150kbps collapse)
+export const STAGE1_CLAMP_MAX_BITRATE_BPS = 720_000; // 720 kbps Stage-1 in-place GCC send-queue drain ceiling
+export const RETRY_VIDEO_MAX_BITRATE_BPS = 750_000; // 750 kbps Stage-2 bounded 1/1 auto-reopen ceiling
+export const TARGET_MIN_SIGNING_WIDTH = 640;
+export const MAX_BANDWIDTH_AUTO_RETRIES = 1; // Strict quota guardrail: at most 1 auto-reopen per user click
+
+export const VIDEO_ENCODING_PROFILES = {
+  primary: {
+    name: "primary",
+    maxBitrate: DEFAULT_VIDEO_MAX_BITRATE_BPS,
+    maxFramerate: 30,
+    scaleResolutionDownBy: 1.0,
+    degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
+  },
+  stabilize: {
+    name: "stabilize",
+    maxBitrate: STAGE1_CLAMP_MAX_BITRATE_BPS,
+    maxFramerate: 30,
+    scaleResolutionDownBy: 1.0,
+    degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
+  },
+  retry_conservative: {
+    name: "retry_conservative",
+    maxBitrate: RETRY_VIDEO_MAX_BITRATE_BPS,
+    maxFramerate: 30,
+    scaleResolutionDownBy: 1.0,
+    degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
+  }
+};
 
 // Official Sign-Speak /v1 WebRTC per-minute rates (1 credit = $0.25)
 const REALTIME_MODEL_RATES_USD_PER_MIN = {
@@ -811,6 +845,10 @@ const state = {
   webrtcWatchdog: null,
   webrtcController: null,
   webrtcEndedHandler: null,
+  webrtcCallUrl: null,
+  webrtcEphemeralSecret: null,
+  webrtcRetryTimer: null,
+  webrtcRunToken: 0,
   webrtcDiagLines: []
 };
 
@@ -834,8 +872,8 @@ function escapeHtml(str) {
 function appendUiDiagLine(rawLine) {
   const safeLine = redactSecretsInDiagText(rawLine);
   state.webrtcDiagLines.push(safeLine);
-  if (state.webrtcDiagLines.length > 120) {
-    state.webrtcDiagLines = state.webrtcDiagLines.slice(-120);
+  if (state.webrtcDiagLines.length > 220) {
+    state.webrtcDiagLines = state.webrtcDiagLines.slice(-220);
   }
   const box = el("webrtc-diag-log");
   if (box) {
@@ -890,6 +928,24 @@ function updateWebRtcStageUI({ step = 0, detail = "", variant = "idle" }) {
   if (detail && el("webrtc-detail-text")) {
     el("webrtc-detail-text").textContent = detail;
   }
+}
+
+function setWebRtcBandwidthBanner(message = "", variant = "hidden") {
+  const banner = el("webrtc-bandwidth-banner");
+  if (!banner) return;
+  if (!message || variant === "hidden") {
+    banner.textContent = "";
+    banner.className = "webrtc-bandwidth-banner hidden";
+    return;
+  }
+  const cls =
+    variant === "latched"
+      ? "webrtc-bandwidth-banner bw-latched"
+      : variant === "recovered"
+      ? "webrtc-bandwidth-banner bw-recovered"
+      : "webrtc-bandwidth-banner";
+  banner.textContent = message;
+  banner.className = cls;
 }
 
 function setPipelineProgress({ visible, headline, elapsedSec, step, jobLabel }) {
@@ -1212,6 +1268,7 @@ async function loadSampleVideoPreview(sample) {
   video.controls = true;
   el("video-stage-label").textContent = "Patient ASL Video Feed";
   el("loopback-notice-banner").classList.add("hidden");
+  setWebRtcBandwidthBanner("", "hidden");
 
   const resolved = await resolvePlayableSampleUrl(sample);
   const fragment = resolved.isLocalTrim
@@ -1732,7 +1789,7 @@ async function handleTranslateUploadedFile() {
   }
 }
 
-// 9. Live WebRTC Streaming (Official m=audio -> m=video SDP Order + Play-Before-Capture + Full RTP Diagnostics)
+// 9. Live WebRTC Streaming (v1.4.8: m=audio -> m=video SDP Order + Play-Before-Capture + 640x360 Bitrate/Resolution Lock + Full RTP/ICE Telemetry + Bounded 1/1 Self-Rescue)
 export function inspectVideoElementVisibility(video, { autoUnhide = true } = {}) {
   if (!video) {
     return {
@@ -1794,7 +1851,11 @@ export function inspectVideoElementVisibility(video, { autoUnhide = true } = {})
   return { visible, width, height, display, visibility, opacity: String(opacity), reason };
 }
 
-export function captureVideoElementStream(video, fps = 30) {
+export function captureVideoElementStream(
+  video,
+  fps = 30,
+  { contentHint = DEFAULT_VIDEO_CONTENT_HINT } = {}
+) {
   if (
     !video ||
     (typeof video.captureStream !== "function" &&
@@ -1820,6 +1881,11 @@ export function captureVideoElementStream(video, fps = 30) {
 
   const videoTrack = videoTracks[0];
   videoTrack.enabled = true;
+  if (contentHint) {
+    try {
+      videoTrack.contentHint = contentHint;
+    } catch {}
+  }
   return { stream, videoTrack };
 }
 
@@ -1906,16 +1972,166 @@ export function summarizeSdpMediaSections(sdpText) {
   };
 }
 
+// Applies ASL handshape-preserving encoding parameters on `RTCRtpSender` & `MediaStreamTrack`:
+// 1. Sets `track.contentHint = "detail"` so Chromium's VideoStreamAdapter defaults to spatial clarity.
+// 2. Mutates `sender.getParameters()` in-place (preserving `transactionId` and read-only `rid`/`ssrc` fields):
+//    - `degradationPreference = "maintain-resolution"` (flexes FPS 30->22->18 on transient jitter instead of collapsing 640x360->320x180)
+//    - `encodings[i] = { active: true, maxBitrate, maxFramerate, scaleResolutionDownBy: 1.0 }`
+//      (`900 kbps` primary / `720 kbps` Stage-1 queue drain / `750 kbps` Stage-2 bounded retry)
+export async function applyVideoSenderEncodingPolicy(
+  sender,
+  track = null,
+  {
+    profile = "primary",
+    maxBitrate = undefined,
+    maxFramerate = undefined,
+    scaleResolutionDownBy = undefined,
+    degradationPreference = undefined,
+    contentHint = DEFAULT_VIDEO_CONTENT_HINT,
+    logNote = null,
+    tag = "sender.encoding_policy"
+  } = {}
+) {
+  const preset = VIDEO_ENCODING_PROFILES[profile] || VIDEO_ENCODING_PROFILES.primary;
+  const targetMaxBitrate =
+    typeof maxBitrate === "number" && maxBitrate > 0 ? Math.round(maxBitrate) : preset.maxBitrate;
+  const targetMaxFramerate =
+    typeof maxFramerate === "number" && maxFramerate > 0
+      ? Math.round(maxFramerate)
+      : preset.maxFramerate;
+  const targetScaleDown =
+    typeof scaleResolutionDownBy === "number" && scaleResolutionDownBy >= 1.0
+      ? scaleResolutionDownBy
+      : preset.scaleResolutionDownBy;
+  const targetDegPref = degradationPreference || preset.degradationPreference;
+
+  const targetTrack = track || sender?.track || null;
+  if (targetTrack) {
+    targetTrack.enabled = true;
+    if (contentHint) {
+      try {
+        targetTrack.contentHint = contentHint;
+      } catch {}
+    }
+  }
+
+  if (!sender || typeof sender.getParameters !== "function") {
+    const summary = `profile=${preset.name} getParameters_unavailable hint=${
+      targetTrack?.contentHint || "none"
+    }`;
+    if (typeof logNote === "function" && tag) logNote(tag, summary);
+    return {
+      applied: false,
+      profileName: preset.name,
+      degradationPreference: null,
+      encodings: [],
+      contentHint: targetTrack?.contentHint || null,
+      maxBitrate: targetMaxBitrate,
+      maxFramerate: targetMaxFramerate,
+      scaleResolutionDownBy: targetScaleDown,
+      summary
+    };
+  }
+
+  let applied = false;
+  let errorNote = "";
+  try {
+    const params = sender.getParameters() || {};
+    params.degradationPreference = targetDegPref;
+
+    const hasEncodings = Array.isArray(params.encodings) && params.encodings.length > 0;
+    if (hasEncodings) {
+      params.encodings.forEach((enc) => {
+        if (!enc || typeof enc !== "object") return;
+        enc.active = true;
+        enc.maxBitrate = targetMaxBitrate;
+        enc.maxFramerate = targetMaxFramerate;
+        enc.scaleResolutionDownBy = targetScaleDown;
+      });
+    }
+
+    if (typeof sender.setParameters === "function") {
+      try {
+        await sender.setParameters(params);
+        applied = true;
+      } catch (firstErr) {
+        // Fallback if engine rejects degradationPreference combined with encodings or pre-negotiation fields
+        try {
+          const fallbackParams = sender.getParameters() || {};
+          if (Array.isArray(fallbackParams.encodings) && fallbackParams.encodings.length > 0) {
+            fallbackParams.encodings.forEach((enc) => {
+              if (!enc || typeof enc !== "object") return;
+              enc.active = true;
+              enc.maxBitrate = targetMaxBitrate;
+              enc.scaleResolutionDownBy = targetScaleDown;
+            });
+          }
+          await sender.setParameters(fallbackParams);
+          applied = true;
+          errorNote = ` (partial_fallback:${firstErr?.name || "setParameters"})`;
+        } catch (secondErr) {
+          errorNote = ` (setParameters_err:${secondErr?.message || firstErr?.message || "unknown"})`;
+        }
+      }
+    }
+  } catch (err) {
+    errorNote = ` (getParameters_err:${err?.message || "unknown"})`;
+  }
+
+  let finalParams = {};
+  try {
+    finalParams = sender.getParameters() || {};
+  } catch {}
+  const finalEncs = Array.isArray(finalParams.encodings) ? finalParams.encodings : [];
+  const encTxt =
+    finalEncs.length > 0
+      ? finalEncs
+          .map(
+            (e, idx) =>
+              `#${idx}(active=${e?.active !== false},maxBr=${e?.maxBitrate ?? "auto"},maxFps=${
+                e?.maxFramerate ?? "auto"
+              },scaleDown=${e?.scaleResolutionDownBy ?? 1})`
+          )
+          .join(",")
+      : "[] (awaiting_negotiation)";
+
+  const summary = `profile=${preset.name} degPref=${
+    finalParams.degradationPreference || "default"
+  } hint=${targetTrack?.contentHint || "none"} encodings=${encTxt}${errorNote}`;
+
+  if (typeof logNote === "function" && tag) {
+    logNote(tag, summary);
+  }
+
+  return {
+    applied,
+    profileName: preset.name,
+    degradationPreference: finalParams.degradationPreference || null,
+    encodings: finalEncs,
+    contentHint: targetTrack?.contentHint || null,
+    maxBitrate: targetMaxBitrate,
+    maxFramerate: targetMaxFramerate,
+    scaleResolutionDownBy: targetScaleDown,
+    summary
+  };
+}
+
 // Configures RTCPeerConnection media sections per official Sign-Speak `/v1/realtime/calls` spec:
 // 1. Prepends `pc.addTransceiver("audio")` FIRST so m-line #0 is audio (when no audio track exists).
 // 2. Attaches `primaryTrack` SECOND via `pc.addTrack()` so m-line #1 is video.
-// 3. Sets video transceiver `direction = "sendonly"` (for SLR outbound recognition) and ensures
-//    `sender.getParameters().encodings` are all `active: true`.
+// 3. Sets video transceiver `direction = "sendonly"` and locks `maintain-resolution` + `maxBitrate` + `scaleResolutionDownBy: 1.0`.
 export async function configurePeerMediaTransceivers(
   pc,
   mediaStream,
   logNote = () => {},
-  { videoDirection = "sendonly" } = {}
+  {
+    videoDirection = "sendonly",
+    encodingProfile = "primary",
+    maxBitrate = undefined,
+    maxFramerate = undefined,
+    scaleResolutionDownBy = undefined,
+    degradationPreference = undefined
+  } = {}
 ) {
   if (!pc || typeof pc.addTrack !== "function") {
     throw new Error("Invalid RTCPeerConnection: addTrack() is unavailable.");
@@ -1969,36 +2185,14 @@ export async function configurePeerMediaTransceivers(
     } catch {}
   }
 
-  let encodingsSummary = "encodings=default";
-  if (typeof sender.getParameters === "function") {
-    try {
-      const params = sender.getParameters() || {};
-      if (Array.isArray(params.encodings) && params.encodings.length > 0) {
-        let modified = false;
-        params.encodings.forEach((enc) => {
-          if (enc && enc.active === false) {
-            enc.active = true;
-            modified = true;
-          }
-        });
-        if (modified && typeof sender.setParameters === "function") {
-          await sender.setParameters(params);
-        }
-        encodingsSummary = `encodings=${params.encodings
-          .map(
-            (e, idx) =>
-              `#${idx}(active=${e?.active !== false}${
-                e?.maxBitrate ? `,maxBr=${e.maxBitrate}` : ""
-              })`
-          )
-          .join(",")}`;
-      } else {
-        encodingsSummary = "encodings=[] (browser-managed)";
-      }
-    } catch (err) {
-      encodingsSummary = `encodings_err=${err?.message || "unknown"}`;
-    }
-  }
+  const encodingPolicy = await applyVideoSenderEncodingPolicy(sender, primaryTrack, {
+    profile: encodingProfile,
+    maxBitrate,
+    maxFramerate,
+    scaleResolutionDownBy,
+    degradationPreference,
+    logNote: null
+  });
 
   const trSummary = transceivers.length
     ? transceivers
@@ -2019,14 +2213,15 @@ export async function configurePeerMediaTransceivers(
       primaryTrack.readyState || "live"
     } muted=${Boolean(primaryTrack.muted)} enabled=${Boolean(
       primaryTrack.enabled
-    )} ${trSummary} ${encodingsSummary})`
+    )} ${trSummary} ${encodingPolicy.summary})`
   );
 
   return {
     sender,
     track: primaryTrack,
     audioTransceiver,
-    videoTransceiver
+    videoTransceiver,
+    encodingPolicy
   };
 }
 
@@ -2047,6 +2242,9 @@ export function attachVideoTrackAndVerifySender(pc, mediaStream, logNote = () =>
   }
   const primaryTrack = videoTracks[0];
   primaryTrack.enabled = true;
+  try {
+    primaryTrack.contentHint = DEFAULT_VIDEO_CONTENT_HINT;
+  } catch {}
   const sender = pc.addTrack(primaryTrack, mediaStream);
   const sendersList = typeof pc.getSenders === "function" ? pc.getSenders() : [sender];
   if (
@@ -2096,11 +2294,15 @@ export function collectMediaPipelineDiagnostics({
       : [];
 
   let encodingsActive = null;
+  let senderDegPref = null;
+  let senderMaxBr = null;
   if (sender && typeof sender.getParameters === "function") {
     try {
       const p = sender.getParameters();
+      senderDegPref = p?.degradationPreference || null;
       if (Array.isArray(p?.encodings) && p.encodings.length > 0) {
         encodingsActive = p.encodings.map((e) => e?.active !== false);
+        senderMaxBr = p.encodings[0]?.maxBitrate || null;
       }
     } catch {}
   }
@@ -2118,19 +2320,22 @@ export function collectMediaPipelineDiagnostics({
     );
   }
   if (activeTrack) {
+    const hintStr = activeTrack.contentHint ? ` hint=${activeTrack.contentHint}` : "";
     parts.push(
       `track[id=${String(activeTrack.id || "vid").slice(0, 14)} state=${
         activeTrack.readyState || "?"
-      } muted=${Boolean(activeTrack.muted)} enabled=${Boolean(activeTrack.enabled)}]`
+      } muted=${Boolean(activeTrack.muted)} enabled=${Boolean(activeTrack.enabled)}${hintStr}]`
     );
   }
   if (sender) {
+    const dpStr = senderDegPref ? ` degPref=${senderDegPref}` : "";
+    const mbStr = senderMaxBr ? ` maxBr=${Math.round(senderMaxBr / 1000)}k` : "";
     parts.push(
       `sender[trackId=${
         sender.track ? String(sender.track.id || "vid").slice(0, 14) : "null"
       }${
         encodingsActive ? ` encActive=${encodingsActive.join(",")}` : ""
-      }]`
+      }${dpStr}${mbStr}]`
     );
   }
   if (transceivers.length > 0) {
@@ -2152,16 +2357,23 @@ export function collectMediaPipelineDiagnostics({
     trackReadyState: activeTrack?.readyState || null,
     trackMuted: activeTrack ? Boolean(activeTrack.muted) : null,
     trackEnabled: activeTrack ? Boolean(activeTrack.enabled) : null,
+    trackContentHint: activeTrack?.contentHint || null,
     senderTrackId: sender?.track?.id || null,
+    degradationPreference: senderDegPref,
+    maxBitrate: senderMaxBr,
     transceivers,
     summary: parts.join(" · ")
   };
 }
 
-// Enumerates ALL `outbound-rtp` reports individually so an `audio` (mid=0) or inactive simulcast
-// report with `framesSent=0` NEVER masks or overwrites the active `video` (mid=1) report!
-export async function readOutboundVideoStats(pc) {
+// Enumerates ALL `outbound-rtp` entries individually PLUS active `codec` (VP8 vs H264), nominated ICE
+// `candidate-pair` (`availableOutgoingBitrate`, `currentRoundTripTime`, `host/srflx/relay` path),
+// `remote-inbound-rtp` (`packetsLost`, `fractionLost`, `jitter`), CPU `avgEncodeMs`, `qualityLimitationDurations`,
+// `qualityLimitationResolutionChanges`, and instantaneous delta `measuredBitrateKbps` / `measuredFps`.
+export async function readOutboundVideoStats(pc, prevSample = null) {
+  const nowTs = Date.now();
   const snapshot = {
+    timestampMs: nowTs,
     foundReport: false,
     framesSent: 0,
     bytesSent: 0,
@@ -2169,9 +2381,37 @@ export async function readOutboundVideoStats(pc) {
     framesEncoded: 0,
     frameWidth: null,
     frameHeight: null,
+    framesPerSecond: null,
+    targetBitrate: null,
+    targetBitrateKbps: null,
+    measuredBitrateBps: null,
+    measuredBitrateKbps: null,
+    measuredFps: null,
     qualityLimitationReason: null,
+    qualityLimitationDurations: null,
+    qualityLimitationResolutionChanges: null,
     encoderImplementation: null,
+    codecMimeType: null,
+    codecShortName: null,
+    codecFmtp: null,
+    keyFramesEncoded: null,
+    nackCount: null,
+    pliCount: null,
+    firCount: null,
+    retransmittedPacketsSent: null,
+    totalEncodeTime: null,
+    avgEncodeMs: null,
+    availableOutgoingBitrate: null,
+    availableOutgoingBitrateKbps: null,
+    currentRoundTripTimeMs: null,
+    localCandidateType: null,
+    remoteCandidateType: null,
+    candidateProtocol: null,
+    packetsLost: null,
+    fractionLostPct: null,
+    jitterMs: null,
     allOutboundReports: [],
+    networkSummary: "",
     perReportSummary: "0 outbound-rtp reports"
   };
   if (!pc || typeof pc.getStats !== "function") {
@@ -2183,18 +2423,137 @@ export async function readOutboundVideoStats(pc) {
     return snapshot;
   }
 
-  let idx = 0;
+  const codecsById = new Map();
+  const localCandidatesById = new Map();
+  const remoteCandidatesById = new Map();
+  const candidatePairs = [];
+  const remoteInboundVideo = [];
+  const rawOutbound = [];
+  let selectedPairId = null;
+
   stats.forEach((report) => {
-    if (!report || report.type !== "outbound-rtp" || report.isRemote) {
+    if (!report || !report.type) return;
+
+    if (report.type === "codec") {
+      const mime = String(report.mimeType || "");
+      const shortName = mime.includes("/") ? mime.split("/")[1] : mime || null;
+      codecsById.set(report.id, {
+        id: report.id,
+        mimeType: mime || null,
+        shortName,
+        clockRate: report.clockRate ?? null,
+        sdpFmtpLine: report.sdpFmtpLine || null,
+        payloadType: report.payloadType ?? null
+      });
       return;
     }
 
+    if (report.type === "local-candidate") {
+      localCandidatesById.set(report.id, {
+        candidateType: report.candidateType || null,
+        protocol: report.protocol || null,
+        relayProtocol: report.relayProtocol || null
+      });
+      return;
+    }
+
+    if (report.type === "remote-candidate") {
+      remoteCandidatesById.set(report.id, {
+        candidateType: report.candidateType || null,
+        protocol: report.protocol || null
+      });
+      return;
+    }
+
+    if (report.type === "transport") {
+      if (report.selectedCandidatePairId) {
+        selectedPairId = report.selectedCandidatePairId;
+      }
+      return;
+    }
+
+    if (report.type === "candidate-pair") {
+      candidatePairs.push(report);
+      return;
+    }
+
+    if (report.type === "remote-inbound-rtp") {
+      const rKind = report.kind || report.mediaType || "";
+      if (rKind === "video" || (!rKind && typeof report.jitter === "number")) {
+        remoteInboundVideo.push(report);
+      }
+      return;
+    }
+
+    if (report.type === "outbound-rtp" && !report.isRemote) {
+      rawOutbound.push(report);
+    }
+  });
+
+  // Resolve active / nominated ICE candidate pair
+  let activePair = null;
+  if (selectedPairId) {
+    activePair = candidatePairs.find((p) => p.id === selectedPairId) || null;
+  }
+  if (!activePair) {
+    activePair =
+      candidatePairs.find((p) => p.nominated && p.state === "succeeded") ||
+      candidatePairs.find((p) => p.selected === true) ||
+      candidatePairs.find((p) => p.state === "succeeded") ||
+      candidatePairs[0] ||
+      null;
+  }
+
+  if (activePair) {
+    if (typeof activePair.availableOutgoingBitrate === "number") {
+      snapshot.availableOutgoingBitrate = activePair.availableOutgoingBitrate;
+      snapshot.availableOutgoingBitrateKbps = Math.round(
+        activePair.availableOutgoingBitrate / 1000
+      );
+    }
+    if (typeof activePair.currentRoundTripTime === "number") {
+      snapshot.currentRoundTripTimeMs = Number(
+        (activePair.currentRoundTripTime * 1000).toFixed(1)
+      );
+    }
+    const loc = activePair.localCandidateId
+      ? localCandidatesById.get(activePair.localCandidateId)
+      : null;
+    const rem = activePair.remoteCandidateId
+      ? remoteCandidatesById.get(activePair.remoteCandidateId)
+      : null;
+    snapshot.localCandidateType = loc?.candidateType || null;
+    snapshot.remoteCandidateType = rem?.candidateType || null;
+    snapshot.candidateProtocol = loc?.relayProtocol || loc?.protocol || rem?.protocol || null;
+  }
+
+  // Enumerate all outbound-rtp entries individually
+  const videoSsrcs = new Set();
+  let idx = 0;
+  for (const report of rawOutbound) {
     const kind =
       report.kind ||
       report.mediaType ||
       (typeof report.framesSent === "number" || typeof report.framesEncoded === "number"
         ? "video"
         : "unknown");
+
+    const codecObj = report.codecId ? codecsById.get(report.codecId) : null;
+    const framesEncoded = Number(report.framesEncoded ?? 0);
+    const totalEncodeTime =
+      typeof report.totalEncodeTime === "number" ? report.totalEncodeTime : null;
+    const avgEncodeMs =
+      framesEncoded > 0 && totalEncodeTime !== null
+        ? Number(((totalEncodeTime / framesEncoded) * 1000).toFixed(2))
+        : null;
+    const targetBitrate =
+      typeof report.targetBitrate === "number" ? report.targetBitrate : null;
+    const targetBitrateKbps =
+      targetBitrate !== null ? Math.round(targetBitrate / 1000) : null;
+
+    if (typeof report.timestamp === "number" && report.timestamp > 0) {
+      snapshot.timestampMs = report.timestamp;
+    }
 
     const entry = {
       index: idx++,
@@ -2203,54 +2562,446 @@ export async function readOutboundVideoStats(pc) {
       kind,
       ssrc: report.ssrc ?? null,
       active: report.active ?? null,
-      framesEncoded: Number(report.framesEncoded ?? 0),
+      codecMimeType: codecObj?.mimeType || null,
+      codecShortName: codecObj?.shortName || null,
+      codecFmtp: codecObj?.sdpFmtpLine || null,
+      framesEncoded,
       framesSent: Number(report.framesSent ?? 0),
       packetsSent: Number(report.packetsSent ?? 0),
       bytesSent: Number(report.bytesSent ?? 0),
       frameWidth: report.frameWidth || null,
       frameHeight: report.frameHeight || null,
+      framesPerSecond:
+        typeof report.framesPerSecond === "number"
+          ? Number(report.framesPerSecond.toFixed(1))
+          : null,
+      targetBitrate,
+      targetBitrateKbps,
+      keyFramesEncoded:
+        typeof report.keyFramesEncoded === "number" ? report.keyFramesEncoded : null,
+      nackCount: typeof report.nackCount === "number" ? report.nackCount : null,
+      pliCount: typeof report.pliCount === "number" ? report.pliCount : null,
+      firCount: typeof report.firCount === "number" ? report.firCount : null,
+      retransmittedPacketsSent:
+        typeof report.retransmittedPacketsSent === "number"
+          ? report.retransmittedPacketsSent
+          : null,
       qualityLimitationReason: report.qualityLimitationReason || null,
+      qualityLimitationDurations: report.qualityLimitationDurations || null,
+      qualityLimitationResolutionChanges:
+        typeof report.qualityLimitationResolutionChanges === "number"
+          ? report.qualityLimitationResolutionChanges
+          : null,
+      totalEncodeTime,
+      avgEncodeMs,
       encoderImplementation: report.encoderImplementation || null
     };
     snapshot.allOutboundReports.push(entry);
 
     if (kind === "video" || (kind === "unknown" && (entry.framesSent > 0 || entry.framesEncoded > 0))) {
       snapshot.foundReport = true;
+      if (entry.ssrc !== null) videoSsrcs.add(entry.ssrc);
       snapshot.framesSent += entry.framesSent;
       snapshot.bytesSent += entry.bytesSent;
       snapshot.packetsSent += entry.packetsSent;
       snapshot.framesEncoded += entry.framesEncoded;
       if (entry.frameWidth) snapshot.frameWidth = entry.frameWidth;
       if (entry.frameHeight) snapshot.frameHeight = entry.frameHeight;
+      if (entry.framesPerSecond !== null) snapshot.framesPerSecond = entry.framesPerSecond;
+      if (entry.targetBitrate !== null) {
+        snapshot.targetBitrate = entry.targetBitrate;
+        snapshot.targetBitrateKbps = entry.targetBitrateKbps;
+      }
       if (entry.qualityLimitationReason) {
         snapshot.qualityLimitationReason = entry.qualityLimitationReason;
+      }
+      if (entry.qualityLimitationDurations) {
+        snapshot.qualityLimitationDurations = entry.qualityLimitationDurations;
+      }
+      if (entry.qualityLimitationResolutionChanges !== null) {
+        snapshot.qualityLimitationResolutionChanges = entry.qualityLimitationResolutionChanges;
       }
       if (entry.encoderImplementation) {
         snapshot.encoderImplementation = entry.encoderImplementation;
       }
+      if (entry.codecMimeType) snapshot.codecMimeType = entry.codecMimeType;
+      if (entry.codecShortName) snapshot.codecShortName = entry.codecShortName;
+      if (entry.codecFmtp) snapshot.codecFmtp = entry.codecFmtp;
+      if (entry.keyFramesEncoded !== null) snapshot.keyFramesEncoded = entry.keyFramesEncoded;
+      if (entry.nackCount !== null) snapshot.nackCount = entry.nackCount;
+      if (entry.pliCount !== null) snapshot.pliCount = entry.pliCount;
+      if (entry.firCount !== null) snapshot.firCount = entry.firCount;
+      if (entry.retransmittedPacketsSent !== null) {
+        snapshot.retransmittedPacketsSent = entry.retransmittedPacketsSent;
+      }
+      if (entry.totalEncodeTime !== null) snapshot.totalEncodeTime = entry.totalEncodeTime;
+      if (entry.avgEncodeMs !== null) snapshot.avgEncodeMs = entry.avgEncodeMs;
     }
-  });
+  }
+
+  // Match remote-inbound-rtp for video SSRC (if available)
+  const matchedRemote =
+    remoteInboundVideo.find((r) => r.ssrc && videoSsrcs.has(r.ssrc)) ||
+    remoteInboundVideo[0] ||
+    null;
+  if (matchedRemote) {
+    if (typeof matchedRemote.packetsLost === "number") {
+      snapshot.packetsLost = matchedRemote.packetsLost;
+    }
+    if (typeof matchedRemote.fractionLost === "number") {
+      snapshot.fractionLostPct = Number((matchedRemote.fractionLost * 100).toFixed(2));
+    }
+    if (typeof matchedRemote.jitter === "number") {
+      snapshot.jitterMs = Number((matchedRemote.jitter * 1000).toFixed(1));
+    }
+    if (
+      snapshot.currentRoundTripTimeMs === null &&
+      typeof matchedRemote.roundTripTime === "number"
+    ) {
+      snapshot.currentRoundTripTimeMs = Number((matchedRemote.roundTripTime * 1000).toFixed(1));
+    }
+  }
+
+  // Compute instantaneous outbound video bitrate & FPS delta from prevSample
+  if (
+    snapshot.foundReport &&
+    prevSample &&
+    typeof prevSample.timestampMs === "number" &&
+    typeof prevSample.bytesSent === "number"
+  ) {
+    const dtMs = snapshot.timestampMs - prevSample.timestampMs;
+    const dBytes = snapshot.bytesSent - prevSample.bytesSent;
+    if (dtMs >= 200 && dBytes >= 0) {
+      snapshot.measuredBitrateBps = Math.round((dBytes * 8 * 1000) / dtMs);
+      snapshot.measuredBitrateKbps = Math.round(snapshot.measuredBitrateBps / 1000);
+      if (typeof prevSample.framesSent === "number") {
+        const dFrames = Math.max(0, snapshot.framesSent - prevSample.framesSent);
+        snapshot.measuredFps = Number(((dFrames * 1000) / dtMs).toFixed(1));
+      }
+    }
+  }
+
+  const netParts = [];
+  if (snapshot.measuredBitrateKbps !== null) netParts.push(`br=${snapshot.measuredBitrateKbps}kbps`);
+  if (snapshot.targetBitrateKbps !== null) netParts.push(`targetBr=${snapshot.targetBitrateKbps}kbps`);
+  if (snapshot.availableOutgoingBitrateKbps !== null) {
+    netParts.push(`availBr=${snapshot.availableOutgoingBitrateKbps}kbps`);
+  }
+  if (snapshot.currentRoundTripTimeMs !== null) {
+    netParts.push(`rtt=${snapshot.currentRoundTripTimeMs}ms`);
+  }
+  if (snapshot.packetsLost !== null) {
+    const fracTxt =
+      snapshot.fractionLostPct !== null && snapshot.fractionLostPct > 0
+        ? `(${snapshot.fractionLostPct}%)`
+        : "";
+    netParts.push(`lost=${snapshot.packetsLost}${fracTxt}`);
+  }
+  if (snapshot.jitterMs !== null) netParts.push(`jit=${snapshot.jitterMs}ms`);
+  if (snapshot.localCandidateType || snapshot.remoteCandidateType || snapshot.candidateProtocol) {
+    const pathTxt = [snapshot.localCandidateType, snapshot.remoteCandidateType]
+      .filter(Boolean)
+      .join("->");
+    const protoTxt = snapshot.candidateProtocol ? `/${snapshot.candidateProtocol}` : "";
+    netParts.push(`ice=${pathTxt || "active"}${protoTxt}`);
+  }
+  snapshot.networkSummary = netParts.join(" ");
 
   if (snapshot.allOutboundReports.length > 0) {
-    snapshot.perReportSummary = snapshot.allOutboundReports
+    const perReportTxt = snapshot.allOutboundReports
       .map((r) => {
-        const res = r.frameWidth && r.frameHeight ? ` ${r.frameWidth}x${r.frameHeight}` : "";
-        const lim =
-          r.qualityLimitationReason && r.qualityLimitationReason !== "none"
-            ? ` lim=${r.qualityLimitationReason}`
-            : "";
-        const encImpl = r.encoderImplementation ? ` enc=${r.encoderImplementation}` : "";
         if (r.kind === "audio") {
           return `[#${r.index} audio mid=${r.mid ?? "?"} pkts=${r.packetsSent} bytes=${r.bytesSent}]`;
         }
-        return `[#${r.index} ${r.kind} mid=${r.mid ?? "?"} ssrc=${r.ssrc ?? "?"} framesEnc=${
+        const codecTxt = r.codecShortName ? ` codec=${r.codecShortName}` : "";
+        const fpsVal = r.framesPerSecond ?? snapshot.measuredFps;
+        const fpsTxt = fpsVal !== null && fpsVal !== undefined ? `@${fpsVal}fps` : "";
+        const res = r.frameWidth && r.frameHeight ? ` ${r.frameWidth}x${r.frameHeight}${fpsTxt}` : "";
+        let lim = "";
+        if (r.qualityLimitationReason) {
+          const d = r.qualityLimitationDurations;
+          const durDetail =
+            d && (Number(d.bandwidth) > 0 || Number(d.cpu) > 0)
+              ? `(bw:${Number(d.bandwidth || 0).toFixed(1)}s,cpu:${Number(d.cpu || 0).toFixed(1)}s${
+                  r.qualityLimitationResolutionChanges !== null
+                    ? `,resChg:${r.qualityLimitationResolutionChanges}`
+                    : ""
+                })`
+              : r.qualityLimitationResolutionChanges
+              ? `(resChg:${r.qualityLimitationResolutionChanges})`
+              : "";
+          if (r.qualityLimitationReason !== "none" || durDetail) {
+            lim = ` lim=${r.qualityLimitationReason}${durDetail}`;
+          }
+        }
+        const encMsTxt = r.avgEncodeMs !== null ? ` encMs=${r.avgEncodeMs}ms` : "";
+        const kfPliTxt =
+          r.keyFramesEncoded !== null || r.pliCount !== null || r.nackCount !== null
+            ? ` kf=${r.keyFramesEncoded ?? 0}/pli=${r.pliCount ?? 0}/nack=${r.nackCount ?? 0}`
+            : "";
+        const encImpl = r.encoderImplementation ? ` enc=${r.encoderImplementation}` : "";
+        return `[#${r.index} ${r.kind} mid=${r.mid ?? "?"} ssrc=${r.ssrc ?? "?"}${codecTxt} framesEnc=${
           r.framesEncoded
-        } framesSent=${r.framesSent} pkts=${r.packetsSent} bytes=${r.bytesSent}${res}${lim}${encImpl}]`;
+        } framesSent=${r.framesSent} pkts=${r.packetsSent} bytes=${r.bytesSent}${res}${lim}${encMsTxt}${kfPliTxt}${encImpl}]`;
       })
       .join(" ");
+
+    snapshot.perReportSummary = snapshot.networkSummary
+      ? `${perReportTxt} · net[${snapshot.networkSummary}]`
+      : perReportTxt;
   }
 
   return snapshot;
+}
+
+// Pure, deterministic 2-stage bounded bandwidth degradation & resolution self-rescue state machine:
+// - Stage 1 (In-Place Encoding Stabilization, $0 extra quota):
+//   Fires once when `frameWidth < targetMinWidth` (e.g. 320x180) OR `lim=bandwidth` persists for 2 consecutive polls (~3s).
+//   Re-asserts `degradationPreference = "maintain-resolution"`, `scaleResolutionDownBy = 1.0`, and clamps `maxBitrate = 720 kbps`
+//   so Chromium's GCC drains send-queue delay without collapsing spatial resolution.
+// - Stage 2 (Bounded Single Auto-Reopen, STRICT max 1 retry per user run):
+//   Fires ONLY if genuine degradation persists AFTER Stage 1 (`frameWidth < targetMinWidth` for 2 consecutive polls ~3s,
+//   OR severe bandwidth starvation `lim=bandwidth` with `<180 kbps` / `<15 fps` for 3 consecutive polls ~4.5s).
+//   If Loopback mode & `autoRetryCount < 1` & clip progress `< 75%`: aborts degraded stream early (saving remaining quota!)
+//   and reopens ONCE (`1/1`) from 0.0s with `retry_conservative` (`750 kbps`, `maintain-resolution`).
+//   Otherwise (retry `1/1` already used, live human webcam, or clip `>= 75%` near end): NEVER reopens again and latches an
+//   honest UI bandwidth degradation banner.
+export function createBandwidthDegradationMonitor({
+  sourceVideoWidth = TARGET_MIN_SIGNING_WIDTH,
+  targetMinWidth = null,
+  allowAutoReopen = true,
+  autoRetryCount = 0,
+  maxAutoRetries = MAX_BANDWIDTH_AUTO_RETRIES,
+  getClipProgressRatio = () => 0,
+  maxReopenProgressRatio = 0.75,
+  severeBitrateFloorKbps = 180,
+  severeFpsFloor = 15,
+  onStage1Stabilize = async () => {},
+  onStage2AutoReopen = async () => {},
+  onDegradationWarning = () => {},
+  onDegradationRecovered = () => {},
+  onLog = () => {}
+} = {}) {
+  const resolvedMinWidth =
+    typeof targetMinWidth === "number" && targetMinWidth > 0
+      ? targetMinWidth
+      : typeof sourceVideoWidth === "number" && sourceVideoWidth > 0
+      ? Math.min(TARGET_MIN_SIGNING_WIDTH, sourceVideoWidth)
+      : TARGET_MIN_SIGNING_WIDTH;
+
+  let lowResStreak = 0;
+  let bwLimStreak = 0;
+  let severeBwStreak = 0;
+  let stage1Applied = false;
+  let stage2Triggered = false;
+  let reopenTriggered = false;
+  let degradationLatched = false;
+  let warningActive = false;
+  let lastResolution = null;
+
+  function getState() {
+    return {
+      resolvedMinWidth,
+      lowResStreak,
+      bwLimStreak,
+      severeBwStreak,
+      stage1Applied,
+      stage2Triggered,
+      reopenTriggered,
+      degradationLatched,
+      warningActive,
+      autoRetryCount,
+      maxAutoRetries,
+      lastResolution
+    };
+  }
+
+  async function evaluateSnapshot(snap) {
+    if (!snap || !snap.foundReport || Number(snap.framesEncoded || 0) <= 0) {
+      return { action: "awaiting_frames", state: getState() };
+    }
+
+    const fw = typeof snap.frameWidth === "number" ? snap.frameWidth : 0;
+    const fh = typeof snap.frameHeight === "number" ? snap.frameHeight : 0;
+    if (fw > 0 && fh > 0) {
+      lastResolution = `${fw}x${fh}`;
+    }
+
+    const isLowRes = fw > 0 && fw < resolvedMinWidth;
+    const isBwLimited = snap.qualityLimitationReason === "bandwidth";
+
+    const refKbps =
+      typeof snap.measuredBitrateKbps === "number" && snap.measuredBitrateKbps > 0
+        ? snap.measuredBitrateKbps
+        : typeof snap.targetBitrateKbps === "number" && snap.targetBitrateKbps > 0
+        ? snap.targetBitrateKbps
+        : typeof snap.availableOutgoingBitrateKbps === "number" &&
+          snap.availableOutgoingBitrateKbps > 0
+        ? snap.availableOutgoingBitrateKbps
+        : null;
+
+    const refFps =
+      typeof snap.framesPerSecond === "number" && snap.framesPerSecond > 0
+        ? snap.framesPerSecond
+        : typeof snap.measuredFps === "number" && snap.measuredFps > 0
+        ? snap.measuredFps
+        : null;
+
+    const isSevereStarvation =
+      isBwLimited &&
+      ((typeof refKbps === "number" && refKbps < severeBitrateFloorKbps) ||
+        (typeof refFps === "number" && refFps < severeFpsFloor));
+
+    lowResStreak = isLowRes ? lowResStreak + 1 : 0;
+    bwLimStreak = isBwLimited ? bwLimStreak + 1 : 0;
+    severeBwStreak = isSevereStarvation ? severeBwStreak + 1 : 0;
+
+    const metricTag = `${lastResolution || "pending_res"} lim=${
+      snap.qualityLimitationReason || "none"
+    }${refKbps !== null ? ` br=${refKbps}kbps` : ""}${
+      refFps !== null ? ` fps=${refFps}` : ""
+    }`;
+
+    // Stage 1: In-place sender encoding clamp ($0 extra quota)
+    if (!stage1Applied && (lowResStreak >= 1 || bwLimStreak >= 2)) {
+      stage1Applied = true;
+      const triggerCause = isLowRes ? "resolution_below_640" : "sustained_lim_bandwidth";
+      onLog(
+        "rtp.bandwidth_stage1_clamp",
+        `cause=${triggerCause} (${metricTag}) -> clamping maxBitrate=${Math.round(
+          STAGE1_CLAMP_MAX_BITRATE_BPS / 1000
+        )}kbps & re-asserting maintain-resolution`
+      );
+      await onStage1Stabilize({
+        snap,
+        cause: triggerCause,
+        isLowRes,
+        isBwLimited,
+        isSevereStarvation,
+        state: getState()
+      });
+
+      if (isLowRes || isSevereStarvation) {
+        warningActive = true;
+        onDegradationWarning({
+          level: "stabilizing",
+          frameWidth: fw || null,
+          frameHeight: fh || null,
+          reason: snap.qualityLimitationReason || "resolution_downscale",
+          measuredBitrateKbps: refKbps,
+          autoRetryCount,
+          maxAutoRetries,
+          message: `WebRTC Uplink Notice: Bandwidth congestion detected (${metricTag}) — applying maintain-resolution @ 720 kbps stabilization...`
+        });
+      }
+
+      if (lowResStreak < 2 && severeBwStreak < 3) {
+        return { action: "stage1_clamp", state: getState() };
+      }
+    }
+
+    // Stage 2: Sustained genuine degradation (`frameWidth < 640` for >=2 polls ~3s OR severe starvation for >=3 polls ~4.5s)
+    if (!stage2Triggered && (lowResStreak >= 2 || severeBwStreak >= 3)) {
+      stage2Triggered = true;
+      const progressRatio = Math.max(0, Number(getClipProgressRatio() || 0));
+      const canAutoReopen = Boolean(
+        allowAutoReopen &&
+          autoRetryCount < maxAutoRetries &&
+          progressRatio < maxReopenProgressRatio
+      );
+
+      if (canAutoReopen) {
+        reopenTriggered = true;
+        warningActive = true;
+        const nextAttempt = autoRetryCount + 1;
+        onLog(
+          "rtp.bandwidth_stage2_reopen",
+          `sustained degradation (${metricTag}, progress=${Math.round(
+            progressRatio * 100
+          )}%) -> closing degraded stream early & auto-reopening (${nextAttempt}/${maxAutoRetries} max) at 750kbps maintain-resolution`
+        );
+        onDegradationWarning({
+          level: "reopening",
+          retryAttempt: nextAttempt,
+          maxAutoRetries,
+          frameWidth: fw || null,
+          frameHeight: fh || null,
+          reason: snap.qualityLimitationReason || "resolution_downscale",
+          measuredBitrateKbps: refKbps,
+          message: `WebRTC Uplink Degraded (${metricTag}): Auto-reopening once (${nextAttempt}/${maxAutoRetries} max) from 0.0s with stabilized 640×360 @ 750 kbps profile to protect ASL handshape accuracy...`
+        });
+        await onStage2AutoReopen({
+          snap,
+          retryAttempt: nextAttempt,
+          maxAutoRetries,
+          progressRatio,
+          metricTag
+        });
+        return { action: "stage2_reopen", state: getState() };
+      }
+
+      degradationLatched = true;
+      warningActive = true;
+      const skipReason =
+        autoRetryCount >= maxAutoRetries
+          ? "retry_cap_reached_1_of_1"
+          : !allowAutoReopen
+          ? "live_camera_no_interrupt"
+          : "clip_past_75pct_threshold";
+
+      onLog(
+        "rtp.bandwidth_degraded_latched",
+        `sustained degradation (${metricTag}) · reopen skipped (${skipReason}) -> keeping maintain-resolution & showing honest UI notice`
+      );
+      const retryNote =
+        autoRetryCount >= maxAutoRetries
+          ? `1/${maxAutoRetries} auto-recovery used`
+          : !allowAutoReopen
+          ? "live camera kept active"
+          : "near clip end";
+      onDegradationWarning({
+        level: "latched",
+        skipReason,
+        autoRetryCount,
+        maxAutoRetries,
+        frameWidth: fw || null,
+        frameHeight: fh || null,
+        reason: snap.qualityLimitationReason || "bandwidth",
+        measuredBitrateKbps: refKbps,
+        message: `WebRTC Uplink Degraded (${metricTag} · ${retryNote}): Network bandwidth constrained video quality, which may reduce ASL recognition accuracy. If the transcript is incomplete, use "Public-Domain CDC Samples" or "Upload Short Clip" REST mode.`
+      });
+      return { action: "stage2_latched", skipReason, state: getState() };
+    }
+
+    // Recovery after Stage 1 / transient dip
+    if (
+      warningActive &&
+      !reopenTriggered &&
+      lowResStreak === 0 &&
+      !isSevereStarvation &&
+      fw >= resolvedMinWidth
+    ) {
+      warningActive = false;
+      degradationLatched = false;
+      onLog("rtp.bandwidth_recovered", `640x360 resolution restored (${metricTag})`);
+      onDegradationRecovered({
+        snap,
+        frameWidth: fw,
+        frameHeight: fh,
+        message: `WebRTC Uplink Stabilized: ${fw}×${fh} ASL handshape resolution restored (${
+          refKbps !== null ? `${refKbps} kbps` : "maintain-resolution active"
+        }).`
+      });
+      return { action: "recovered", state: getState() };
+    }
+
+    return { action: "none", state: getState() };
+  }
+
+  return {
+    evaluateSnapshot,
+    getState
+  };
 }
 
 export function createOutboundFramesWatchdog({
@@ -2264,6 +3015,14 @@ export function createOutboundFramesWatchdog({
   onLog = () => {},
   onZeroFramesWarning = () => {},
   onRecovered = () => {},
+  sourceVideoWidth = TARGET_MIN_SIGNING_WIDTH,
+  allowAutoReopen = false,
+  autoRetryCount = 0,
+  maxAutoRetries = MAX_BANDWIDTH_AUTO_RETRIES,
+  getClipProgressRatio = () => 0,
+  onBandwidthAutoReopen = async () => {},
+  onBandwidthWarning = () => {},
+  onBandwidthRecovered = () => {},
   watchdogDelayMs = 3_000,
   postReplaceCheckMs = 2_500,
   pollIntervalMs = 1_500,
@@ -2283,6 +3042,39 @@ export function createOutboundFramesWatchdog({
   let recoveredAfterReplace = false;
   let lastFramesSent = 0;
   let prevVideoTime = video ? Number(video.currentTime || 0) : null;
+  let prevStatsSample = null;
+
+  const bandwidthMonitor = createBandwidthDegradationMonitor({
+    sourceVideoWidth:
+      video && Number(video.videoWidth) > 0 ? Number(video.videoWidth) : sourceVideoWidth,
+    allowAutoReopen,
+    autoRetryCount,
+    maxAutoRetries,
+    getClipProgressRatio,
+    onStage1Stabilize: async () => {
+      await applyVideoSenderEncodingPolicy(sender, sender?.track || track, {
+        profile: "stabilize",
+        logNote: onLog,
+        tag: "sender.stage1_stabilized"
+      });
+    },
+    onStage2AutoReopen: async (ctx) => {
+      await onBandwidthAutoReopen(ctx);
+    },
+    onDegradationWarning: onBandwidthWarning,
+    onDegradationRecovered: onBandwidthRecovered,
+    onLog
+  });
+
+  function updatePrevStats(snap) {
+    if (snap && snap.foundReport) {
+      prevStatsSample = {
+        timestampMs: snap.timestampMs,
+        bytesSent: snap.bytesSent,
+        framesSent: snap.framesSent
+      };
+    }
+  }
 
   function logPipelineAndStats(tag, snap) {
     const mediaDiag = collectMediaPipelineDiagnostics({
@@ -2320,7 +3112,8 @@ export function createOutboundFramesWatchdog({
       return null;
     }
     try {
-      const snap = await readOutboundVideoStats(pc);
+      const snap = await readOutboundVideoStats(pc, prevStatsSample);
+      updatePrevStats(snap);
       if (stopped || !isActive()) return snap;
       lastFramesSent = snap.framesSent;
       logPipelineAndStats("rtp.outbound", snap);
@@ -2335,6 +3128,10 @@ export function createOutboundFramesWatchdog({
           `Recovered via replaceTrack() — outbound framesSent=${snap.framesSent} actively streaming`
         );
       }
+
+      if (!stopped && isActive()) {
+        await bandwidthMonitor.evaluateSnapshot(snap);
+      }
       return snap;
     } catch (err) {
       onLog("rtp.stats_error", err?.message || "pc.getStats() failed");
@@ -2345,7 +3142,8 @@ export function createOutboundFramesWatchdog({
   async function runPostReplaceVerification() {
     if (stopped || !isActive()) return null;
     try {
-      const postSnap = await readOutboundVideoStats(pc);
+      const postSnap = await readOutboundVideoStats(pc, prevStatsSample);
+      updatePrevStats(postSnap);
       if (stopped || !isActive()) return postSnap;
       lastFramesSent = postSnap.framesSent;
       const mediaDiag = logPipelineAndStats("rtp.post_replace_check", postSnap);
@@ -2391,7 +3189,8 @@ export function createOutboundFramesWatchdog({
     if (stopped || !isActive()) return null;
     let snap;
     try {
-      snap = await readOutboundVideoStats(pc);
+      snap = await readOutboundVideoStats(pc, prevStatsSample);
+      updatePrevStats(snap);
     } catch (err) {
       onLog("rtp.stats_error", err?.message || "3s watchdog getStats failed");
       return null;
@@ -2404,6 +3203,7 @@ export function createOutboundFramesWatchdog({
         "rtp.watchdog_3s_ok",
         `Healthy at 3s: videoFramesSent=${snap.framesSent} videoBytesSent=${snap.bytesSent} · ${snap.perReportSummary}`
       );
+      await bandwidthMonitor.evaluateSnapshot(snap);
       return snap;
     }
 
@@ -2441,13 +3241,16 @@ export function createOutboundFramesWatchdog({
         onExtraStream(fresh.stream);
       }
       freshTrack.enabled = true;
+      try {
+        freshTrack.contentHint = DEFAULT_VIDEO_CONTENT_HINT;
+      } catch {}
       await sender.replaceTrack(freshTrack);
       replaceSucceeded = true;
       onLog(
         "rtp.replace_track_ok",
         `sender.replaceTrack(${freshTrack.id || "video-rebound"}) succeeded (state=${
           freshTrack.readyState || "live"
-        } muted=${Boolean(freshTrack.muted)})`
+        } muted=${Boolean(freshTrack.muted)} hint=${freshTrack.contentHint || "none"})`
       );
     } catch (err) {
       onLog("rtp.replace_track_failed", err?.message || "sender.replaceTrack() rejected");
@@ -2491,14 +3294,47 @@ export function createOutboundFramesWatchdog({
     pollOnce,
     runThreeSecondCheck,
     runPostReplaceVerification,
+    getBandwidthState: () => bandwidthMonitor.getState(),
     getState: () => ({
       stopped,
       replaceAttempted,
       replaceSucceeded,
       recoveredAfterReplace,
-      lastFramesSent
+      lastFramesSent,
+      bandwidth: bandwidthMonitor.getState()
     })
   };
+}
+
+// Official Sign-Speak §5 call hangup (`DELETE callUrl` with ephemeral `s8k_cs_...`) so the
+// 2-session account slot frees immediately on session end or bounded 1/1 auto-reopen.
+async function hangupWebRtcCallOnServer(timeoutMs = 450) {
+  const callUrl = state.webrtcCallUrl;
+  const clientSecret = state.webrtcEphemeralSecret;
+  state.webrtcCallUrl = null;
+  state.webrtcEphemeralSecret = null;
+  if (!callUrl || !clientSecret || typeof globalThis.fetch !== "function") {
+    return false;
+  }
+  try {
+    await Promise.race([
+      fetch(callUrl, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${clientSecret}` }
+      }),
+      new Promise((resolve) => setTimeout(resolve, timeoutMs))
+    ]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function clearPendingAutoRetryTimer() {
+  if (state.webrtcRetryTimer !== null) {
+    clearTimeout(state.webrtcRetryTimer);
+    state.webrtcRetryTimer = null;
+  }
 }
 
 function teardownWebRtcTransport(restoreSamplePreview = false) {
@@ -2506,6 +3342,9 @@ function teardownWebRtcTransport(restoreSamplePreview = false) {
     state.webrtcWatchdog.stop();
     state.webrtcWatchdog = null;
   }
+
+  // Fire non-blocking DELETE on active Sign-Speak call URL before closing RTCPeerConnection
+  hangupWebRtcCallOnServer().catch(() => {});
 
   const video = el("patient-video");
   if (video && state.webrtcEndedHandler) {
@@ -2566,7 +3405,15 @@ function teardownWebRtcTransport(restoreSamplePreview = false) {
   refreshLoopbackSelectorUI();
 }
 
-function forceCancelLiveSession(statusLabel = "Idle · Ready", restoreSample = true) {
+function forceCancelLiveSession(
+  statusLabel = "Idle · Ready",
+  restoreSample = true,
+  { cancelAutoRetry = true } = {}
+) {
+  if (cancelAutoRetry) {
+    clearPendingAutoRetryTimer();
+    state.webrtcRunToken += 1;
+  }
   if (state.webrtcController) {
     state.webrtcController.forceAbort(statusLabel);
   }
@@ -2579,6 +3426,8 @@ function forceCancelLiveSession(statusLabel = "Idle · Ready", restoreSample = t
 }
 
 function requestGracefulStopLiveSession() {
+  clearPendingAutoRetryTimer();
+  state.webrtcRunToken += 1;
   if (state.webrtcController) {
     state.webrtcController.requestStop(
       "Stopping — sent slr.stop, awaiting final slr.transcript.done (up to 20s)..."
@@ -2590,16 +3439,18 @@ function requestGracefulStopLiveSession() {
 
 // Unified direct `video.captureStream(30)` setup for BOTH built-in CDC clips and browser-only `blob:` Local Unseen Files:
 // 1. Verifies `<video>` is visible with non-zero layout dimensions (`inspectVideoElementVisibility`).
-// 2. Calls `await video.play()` FIRST (matching v1.4!) so Chromium activates its WebMediaPlayer frame sink
-//    and keeps the track un-muted BEFORE `video.captureStream(30)` is invoked.
-// 3. Crawls at `playbackRate = 0.25` during the ~1.5s token+SDP+admission handshake (capping pre-roll at 0.6s
-//    if waiting room queues longer) and restores `playbackRate = 1.0` on `session.admitted` with ZERO `currentTime` seek!
+// 2. Calls `await video.play()` at 1.0x FIRST (matching v1.4!) so Chromium activates its WebMediaPlayer frame sink
+//    and keeps the track un-muted BEFORE `video.captureStream(30)` (`contentHint = "detail"`) is invoked.
+// 3. Crawls at `playbackRate = 0.25` during the ~1.2–2.5s token+SDP+admission handshake (`<= 0.6s` advance, covered by
+//    `preroll_frames: 30`) and restores `playbackRate = 1.0` on `session.admitted` with ZERO `currentTime` seek and
+//    ZERO post-admission `replaceTrack` double-IDR keyframe spike!
 export async function prepareLoopbackMediaStream(
   video,
   sourceDescriptor,
   {
     logMediaNote = () => {},
     checkAssetFn = checkLocalAssetExists,
+    preAdmissionRate = PRE_ADMISSION_PLAYBACK_RATE,
     localFile = state.loopbackLocalFile,
     localBlobUrl = state.loopbackLocalBlobUrl,
     setLocalBlobUrl = (u) => {
@@ -2709,14 +3560,14 @@ export async function prepareLoopbackMediaStream(
   if (rawW > 640) {
     logMediaNote(
       "media.resolution_notice",
-      `source is ${rawW}x${rawH} (>640px; streaming direct video.captureStream(30) without canvas — ≤640px file recommended if uplink is slow)`
+      `source is ${rawW}x${rawH} (>640px; streaming direct video.captureStream(30) with maintain-resolution — ≤640px file recommended if uplink is slow)`
     );
   }
 
   // CRITICAL (exact v1.4 proven timing):
   // 1. Call `await video.play()` at 1.0x FIRST and wait briefly for the first rendered frame so
   //    `video.paused === false` and Chromium's WebMediaPlayer compositor sink is actively producing frames.
-  // 2. ONLY THEN call `video.captureStream(30)` — NEVER capture on a paused `<video>` element!
+  // 2. ONLY THEN call `video.captureStream(30)` (`contentHint = "detail"`) — NEVER capture on a paused `<video>`!
   await video.play();
   await new Promise((resolve) => {
     if (Number(video.currentTime) > 0) {
@@ -2743,21 +3594,36 @@ export async function prepareLoopbackMediaStream(
     throw new Error("video.play() resolved but element remained paused; click Run Loopback Self-Test directly.");
   }
 
-  const { stream, videoTrack } = captureVideoElementStream(video, 30);
+  const { stream, videoTrack } = captureVideoElementStream(video, 30, {
+    contentHint: DEFAULT_VIDEO_CONTENT_HINT
+  });
+
+  // Slow-crawl at `0.25x` while token + SDP + waiting room complete (~1.2–2.5s -> only ~0.3–0.6s advance,
+  // 100% covered by `preroll_frames: 30`), avoiding `>2.0s` rewind + `replaceTrack()` double-IDR burst on admission!
+  if (typeof preAdmissionRate === "number" && preAdmissionRate > 0 && preAdmissionRate < 1.0) {
+    try {
+      video.playbackRate = preAdmissionRate;
+    } catch {}
+  }
 
   const dimLabel = rawW && rawH ? `${rawW}x${rawH}, ` : "";
   logMediaNote(
     "media.captured_after_play",
-    `v1.4 timing restored: await play() -> video.captureStream(30) (${dimLabel}${actualDuration.toFixed(
+    `v1.4.8 play() -> captureStream(30) (${dimLabel}${actualDuration.toFixed(
       1
-    )}s, rs=${video.readyState}, paused=${Boolean(video.paused)}, t=${(
-      Number(video.currentTime) || 0
-    ).toFixed(2)}s, track=${videoTrack.id || "video-0"}:${
-      videoTrack.readyState || "live"
-    } muted=${Boolean(videoTrack.muted)} enabled=${Boolean(videoTrack.enabled)})`
+    )}s, rs=${video.readyState}, paused=${Boolean(video.paused)}, preRate=${Number(
+      video.playbackRate || 1
+    ).toFixed(2)}x, t=${(Number(video.currentTime) || 0).toFixed(2)}s, track=${
+      videoTrack.id || "video-0"
+    }:${videoTrack.readyState || "live"} muted=${Boolean(videoTrack.muted)} hint=${
+      videoTrack.contentHint || "none"
+    })`
   );
 
   async function recaptureWhileActivelyPlaying() {
+    try {
+      video.playbackRate = 1.0;
+    } catch {}
     if (video.paused && !video.ended) {
       await video.play();
     }
@@ -2765,19 +3631,27 @@ export async function prepareLoopbackMediaStream(
     if (video.paused) {
       throw new Error("Cannot recapture captureStream(30): <video> is still paused.");
     }
-    return captureVideoElementStream(video, 30);
+    return captureVideoElementStream(video, 30, { contentHint: DEFAULT_VIDEO_CONTENT_HINT });
   }
 
   return {
     stream,
     videoTrack,
     durationSec: actualDuration,
+    sourceWidth: rawW || TARGET_MIN_SIGNING_WIDTH,
+    sourceHeight: rawH || 360,
     // On `session.admitted`:
-    // - If handshake took <= 2.0s (normal case), keep continuous 1.0x playback untouched (zero pause, zero seek!).
-    // - If waiting room queued > 2.0s, reset to 0.0s, await `video.play()` FIRST, then re-capture a fresh
-    //   playing `captureStream(30)` track and hot-swap it into `sender.replaceTrack()` so no paused/seek freeze occurs!
+    // - Restore `video.playbackRate = 1.0` smoothly with ZERO `currentTime` seek and ZERO `replaceTrack()`!
+    // - Only if waiting room queued > ~8s (`video.currentTime > 2.0` even at `0.25x`), rewind to 0.0s & rebind.
     startPlaybackOnAdmitted: async (senderToRebind = null, onReboundStream = () => {}) => {
-      if (Number(video.currentTime) > 2.0 && senderToRebind && typeof senderToRebind.replaceTrack === "function") {
+      try {
+        video.playbackRate = 1.0;
+      } catch {}
+      if (
+        Number(video.currentTime) > 2.0 &&
+        senderToRebind &&
+        typeof senderToRebind.replaceTrack === "function"
+      ) {
         video.currentTime = 0;
         await video.play();
         const fresh = await recaptureWhileActivelyPlaying();
@@ -2785,7 +3659,7 @@ export async function prepareLoopbackMediaStream(
         await senderToRebind.replaceTrack(fresh.videoTrack);
         logMediaNote(
           "media.admitted_rewound_rebound",
-          `Waiting room >2s -> restarted play() at 0.0s & rebound fresh playing track (${fresh.videoTrack.id})`
+          `Waiting room >8s -> restarted play() at 0.0s & rebound fresh playing track (${fresh.videoTrack.id})`
         );
         return;
       }
@@ -2801,10 +3675,21 @@ export async function prepareLoopbackMediaStream(
   };
 }
 
-async function startRealtimeWebRtcSession(mode = "camera") {
-  forceCancelLiveSession("Preparing WebRTC...", false);
+async function startRealtimeWebRtcSession(
+  mode = "camera",
+  { autoRetryAttempt = 0, preserveDiagLog = false } = {}
+) {
+  const isAutoRetry = autoRetryAttempt > 0;
+  forceCancelLiveSession(
+    isAutoRetry ? `Auto-reopening stabilized 640×360 session (${autoRetryAttempt}/${MAX_BANDWIDTH_AUTO_RETRIES})...` : "Preparing WebRTC...",
+    false,
+    { cancelAutoRetry: !isAutoRetry }
+  );
 
+  const activeRunToken = ++state.webrtcRunToken;
   const isLoopback = mode === "loopback";
+  const encodingProfileName = isAutoRetry ? "retry_conservative" : "primary";
+  const activeProfile = VIDEO_ENCODING_PROFILES[encodingProfileName];
   let loopbackDesc = null;
 
   if (isLoopback) {
@@ -2839,9 +3724,23 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     : "loopback";
   const disclaimerText = isLoopback ? loopbackDesc.disclaimerLabel : "";
 
-  clearUiDiagLog();
+  if (!preserveDiagLog) {
+    clearUiDiagLog();
+    setWebRtcBandwidthBanner("", "hidden");
+  } else {
+    appendUiDiagLine(
+      `[retry] SYS · session.auto_reopen_separator · === AUTO-RECOVERY REOPEN (${autoRetryAttempt}/${MAX_BANDWIDTH_AUTO_RETRIES} MAX) · profile=${encodingProfileName} (${Math.round(
+        activeProfile.maxBitrate / 1000
+      )}kbps, ${activeProfile.degradationPreference}) ===`
+    );
+  }
+
   appendUiDiagLine(
-    `[+0.00s] SYS · session.init · v1.4.7 mode=${controllerMode} sdp=audio_first_video_sendonly capture=play_then_captureStream_30${
+    `[+0.00s] SYS · session.init · v1.4.8 mode=${controllerMode} attempt=${
+      autoRetryAttempt + 1
+    } profile=${encodingProfileName}(maxBr=${Math.round(
+      activeProfile.maxBitrate / 1000
+    )}kbps,degPref=${activeProfile.degradationPreference}) sdp=audio_first_video_sendonly${
       isLoopback ? ` (${disclaimerText})` : " (Live Webcam Beta)"
     }`
   );
@@ -2881,12 +3780,16 @@ async function startRealtimeWebRtcSession(mode = "camera") {
   updateWebRtcStageUI({
     step: 1,
     detail: isLoopback
-      ? `Priming video.play() -> captureStream(30) (${disclaimerText})...`
+      ? `Priming ${isAutoRetry ? "stabilized 750 kbps retry" : "900 kbps maintain-resolution"} stream (${disclaimerText})...`
       : "Requesting webcam (640×480 @ 30 fps) & minting 60s ephemeral token...",
     variant: "working"
   });
   setRecognitionStatus(
-    isLoopback ? "Priming Play-Then-Capture..." : "Starting Live Webcam (Beta)...",
+    isAutoRetry
+      ? `Auto-Recovery (${autoRetryAttempt}/${MAX_BANDWIDTH_AUTO_RETRIES})...`
+      : isLoopback
+      ? "Priming Play-Then-Capture..."
+      : "Starting Live Webcam (Beta)...",
     "working"
   );
 
@@ -2894,6 +3797,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     let mediaStream;
     let primaryVideoTrack = null;
     let streamDurationSec = 60;
+    let sourceVideoWidth = TARGET_MIN_SIGNING_WIDTH;
     let startLoopbackPlayback = async () => {};
     let recaptureFreshTrackFn = null;
 
@@ -2906,6 +3810,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       mediaStream = prep.stream;
       primaryVideoTrack = prep.videoTrack;
       streamDurationSec = prep.durationSec || loopbackDesc.durationSec || 28;
+      sourceVideoWidth = prep.sourceWidth || TARGET_MIN_SIGNING_WIDTH;
       startLoopbackPlayback = prep.startPlaybackOnAdmitted;
       recaptureFreshTrackFn = prep.recaptureFreshVideoTrack;
     } else {
@@ -2918,16 +3823,25 @@ async function startRealtimeWebRtcSession(mode = "camera") {
         video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 30 } }
       });
       primaryVideoTrack = mediaStream.getVideoTracks()[0] || null;
+      if (primaryVideoTrack) {
+        try {
+          primaryVideoTrack.contentHint = DEFAULT_VIDEO_CONTENT_HINT;
+        } catch {}
+      }
       video.srcObject = mediaStream;
       video.muted = true;
       await video.play();
+      sourceVideoWidth = Number(video.videoWidth) || 640;
       recaptureFreshTrackFn = async () => {
         const liveTrack = mediaStream.getVideoTracks()[0];
         if (!liveTrack) throw new Error("No active webcam video track to clone.");
         const cloned = typeof liveTrack.clone === "function" ? liveTrack.clone() : liveTrack;
+        try {
+          cloned.contentHint = DEFAULT_VIDEO_CONTENT_HINT;
+        } catch {}
         return { stream: null, videoTrack: cloned };
       };
-      appendUiDiagLine("[+0.10s] SYS · media.webcam_ready · getUserMedia 640x480@30fps active");
+      appendUiDiagLine("[+0.10s] SYS · media.webcam_ready · getUserMedia 640x480@30fps contentHint=detail active");
     }
     state.webrtcStream = mediaStream;
 
@@ -2956,6 +3870,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     if (!tokenRes.ok || !tokenData.ok || !tokenData.clientSecret?.value) {
       throw new Error(tokenData.error || "Could not mint ephemeral WebRTC client secret.");
     }
+    if (activeRunToken !== state.webrtcRunToken) return;
 
     const ephemeralSecret = tokenData.clientSecret.value;
     const confirmedContinuous = Boolean(
@@ -2995,12 +3910,40 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       (tag, summary) => {
         appendUiDiagLine(`[+0.28s] SYS · ${tag} · ${summary}`);
       },
-      { videoDirection: "sendonly" }
+      {
+        videoDirection: "sendonly",
+        encodingProfile: encodingProfileName
+      }
     );
     state.webrtcSender = videoSender;
 
+    let hasServerReflexiveOrRelay = false;
     pc.oniceconnectionstatechange = () => {
       appendUiDiagLine(`[ice] SYS · ice.state · iceConnectionState=${pc.iceConnectionState}`);
+    };
+
+    let reopeningInFlight = false;
+    const triggerBoundedAutoReopen = async ({ retryAttempt, maxAutoRetries, metricTag }) => {
+      if (reopeningInFlight || activeRunToken !== state.webrtcRunToken) return;
+      reopeningInFlight = true;
+      appendUiDiagLine(
+        `[auto-retry] SYS · session.reopen_scheduled · Closing degraded session (${metricTag}) via DELETE & relaunching (${retryAttempt}/${maxAutoRetries}) in 350ms...`
+      );
+      await hangupWebRtcCallOnServer(450);
+      if (state.webrtcController) {
+        state.webrtcController.forceAbort(
+          `Auto-reopening (${retryAttempt}/${maxAutoRetries}) at 750 kbps maintain-resolution...`
+        );
+      }
+      teardownWebRtcTransport(false);
+      state.webrtcRetryTimer = setTimeout(() => {
+        state.webrtcRetryTimer = null;
+        if (activeRunToken !== state.webrtcRunToken) return;
+        startRealtimeWebRtcSession(mode, {
+          autoRetryAttempt: retryAttempt,
+          preserveDiagLog: true
+        }).catch(() => {});
+      }, 350);
     };
 
     const controller = createRealtimeProtocolController({
@@ -3052,9 +3995,14 @@ async function startRealtimeWebRtcSession(mode = "camera") {
               if (fresh?.stream) state.webrtcExtraStreams.push(fresh.stream);
               if (fresh?.videoTrack) return videoSender.replaceTrack(fresh.videoTrack);
             })
+            .then(() =>
+              applyVideoSenderEncodingPolicy(videoSender, videoSender?.track, {
+                profile: encodingProfileName
+              })
+            )
             .then(() => {
               appendUiDiagLine(
-                "[admitted] SYS · admitted.track_rebound · replaced ended waiting-room track via replaceTrack()"
+                "[admitted] SYS · admitted.track_rebound · replaced ended waiting-room track via replaceTrack() & re-locked maintain-resolution"
               );
             })
             .catch(() => {});
@@ -3065,9 +4013,28 @@ async function startRealtimeWebRtcSession(mode = "camera") {
           sender: videoSender,
           video,
           track: primaryVideoTrack,
+          sourceVideoWidth,
+          allowAutoReopen: isLoopback,
+          autoRetryCount: autoRetryAttempt,
+          maxAutoRetries: MAX_BANDWIDTH_AUTO_RETRIES,
+          getClipProgressRatio: () =>
+            isLoopback && streamDurationSec > 0
+              ? Math.min(1, Number(video.currentTime || 0) / streamDurationSec)
+              : 0,
+          onBandwidthAutoReopen: triggerBoundedAutoReopen,
+          onBandwidthWarning: ({ level, message }) => {
+            setWebRtcBandwidthBanner(message, level === "latched" ? "latched" : "warn");
+            if (el("webrtc-detail-text")) {
+              el("webrtc-detail-text").textContent = message;
+            }
+          },
+          onBandwidthRecovered: ({ message }) => {
+            setWebRtcBandwidthBanner(message, "recovered");
+          },
           isActive: () =>
             Boolean(
-              state.webrtcController &&
+              !reopeningInFlight &&
+                state.webrtcController &&
                 state.webrtcPc === pc &&
                 state.webrtcController.getPhase() === "active_signing" &&
                 !(isLoopback && video && video.ended)
@@ -3128,12 +4095,22 @@ async function startRealtimeWebRtcSession(mode = "camera") {
         }
       },
       onTranscriptUpdate: ({ text, segments, isFinal, provenance, disclaimerLabel }) => {
+        if (reopeningInFlight) return;
         const tag = isLoopback ? `[${disclaimerLabel}] ` : "";
         el("persistent-caption-text").textContent = text
           ? `${tag}${text}`
           : "Signing activity detected — decoding...";
         if (isFinal || text || segments.length > 0) {
           renderTriageOutput(text, segments, provenance, isFinal);
+        }
+        if (isFinal && isAutoRetry) {
+          const banner = el("webrtc-bandwidth-banner");
+          if (banner && !banner.classList.contains("bw-latched")) {
+            setWebRtcBandwidthBanner(
+              `Auto-Recovery (1/${MAX_BANDWIDTH_AUTO_RETRIES}) Completed: Stabilized 640×360 @ 750 kbps maintain-resolution stream finished cleanly.`,
+              "recovered"
+            );
+          }
         }
       },
       onDiagnosticLog: (entry) => {
@@ -3170,14 +4147,37 @@ async function startRealtimeWebRtcSession(mode = "camera") {
         resolve();
         return;
       }
-      const timeout = setTimeout(resolve, 3500);
+      let settled = false;
+      let quietTimer = null;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(hardCap);
+        if (quietTimer !== null) clearTimeout(quietTimer);
+        resolve();
+      };
+      const hardCap = setTimeout(done, 2500);
+      pc.onicecandidate = (evt) => {
+        if (!evt || !evt.candidate) {
+          done();
+          return;
+        }
+        const candStr = String(evt.candidate.candidate || "");
+        if (/\btyp\s+(?:srflx|relay)\b/i.test(candStr)) {
+          hasServerReflexiveOrRelay = true;
+        }
+        if (hasServerReflexiveOrRelay) {
+          if (quietTimer !== null) clearTimeout(quietTimer);
+          quietTimer = setTimeout(done, 450);
+        }
+      };
       pc.onicegatheringstatechange = () => {
         if (pc.iceGatheringState === "complete") {
-          clearTimeout(timeout);
-          resolve();
+          done();
         }
       };
     });
+    if (activeRunToken !== state.webrtcRunToken) return;
 
     const callsUrl = tokenData.callsUrl || "https://api.sign-speak.com/v1/realtime/calls";
     const sdpStarted = Date.now();
@@ -3195,17 +4195,35 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       throw new Error(`POST /v1/realtime/calls failed (${sdpRes.status}): ${errTxt.slice(0, 180)}`);
     }
 
+    const locHeader =
+      typeof sdpRes.headers?.get === "function"
+        ? sdpRes.headers.get("Location") || sdpRes.headers.get("location")
+        : null;
+    if (locHeader) {
+      try {
+        state.webrtcCallUrl = new URL(locHeader, callsUrl).href;
+        state.webrtcEphemeralSecret = ephemeralSecret;
+      } catch {}
+    }
+
     const answerSdp = await sdpRes.text();
     const answerInfo = summarizeSdpMediaSections(answerSdp);
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+
+    // Re-apply & verify sender encoding policy AFTER setRemoteDescription in case browser populated encodings during SDP negotiation
+    await applyVideoSenderEncodingPolicy(videoSender, primaryVideoTrack, {
+      profile: encodingProfileName,
+      logNote: (t, s) => controller.logSystemNote(t, s),
+      tag: "sender.post_answer_verified"
+    });
 
     const negotiatedVideoDir =
       videoTransceiver?.currentDirection || answerInfo.videoSection?.direction || "unknown";
     controller.logSystemNote(
       "sdp.answer_m_lines",
-      `HTTP ${sdpRes.status} (${Date.now() - sdpStarted}ms) videoNegotiated=${negotiatedVideoDir} · ${
-        answerInfo.summary
-      }`
+      `HTTP ${sdpRes.status} (${Date.now() - sdpStarted}ms) videoNegotiated=${negotiatedVideoDir} callDeleteReady=${Boolean(
+        state.webrtcCallUrl
+      )} · ${answerInfo.summary}`
     );
 
     if (
@@ -3222,7 +4240,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
       endpoint: "POST /v1/realtime/calls (WebRTC Connected · Awaiting Admission)",
       latencyMs: Date.now() - sdpStarted,
       modeFlag: isLoopback
-        ? `${disclaimerText} (~$${est.usdFormatted})`
+        ? `${disclaimerText} (~$${est.usdFormatted}${isAutoRetry ? " · Retry 1/1" : ""})`
         : `WebRTC Live Camera Beta (${rtModel})`
     });
   } catch (err) {
