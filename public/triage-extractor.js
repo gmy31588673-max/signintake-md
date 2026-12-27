@@ -1,34 +1,31 @@
-// Deterministic, Zero-Hallucination Clinical Intake Field Extractor (v1.4 Release)
+// Deterministic, Zero-Hallucination Clinical Intake Field Extractor (v1.4.6 Release)
 //
-// Upgrades in v1.4 (Grounded in Clinical ASL & Emergency Triage YouTube Research):
-// 1. P0 High-Acuity Emergency Red Flags:
-//    - CDC Red-Flag Quartet + qo9CbXNvNRw variants ("on-going pain", "difficulty thinking",
-//      "staying awake", "lips or face look blue")
-//    - Stroke / FAST acute neurological deficits (face drooping, arm weakness, slurred speech, numbness)
-//    - Seizure, Syncope / Unconsciousness, and Concussion / Head Trauma
-//    - Airway Swelling / Anaphylaxis ("throat swelling/closing", "swollen tongue/lips", "cannot swallow")
-//    - Severe / Uncontrolled / Internal Bleeding ("heavy bleeding", "vomiting/coughing up blood")
-// 2. P1 Standard Urgent-Care Chief Complaints (Extracted without false Red-Flag alarms):
-//    - Fixes v1.3 gap where nausea/vomiting only matched body location: full GI cluster
-//      (nausea, vomiting, diarrhea, stomach ache, abdominal pain)
-//    - Headache/migraine, ENT/upper-respiratory (sore throat, loss of taste/smell, congestion, runny nose),
-//      constitutional (muscle/body aches, fatigue/very tired, weakness), orthopedic (fracture/broken bone, sprain)
-// 3. P2 High-Risk Clinical Context & Past Medical History:
-//    - Pregnancy, Diabetes, Hypertension / High Blood Pressure, Heart Disease, Asthma
-// 4. Upgraded Negation Guardrail:
-//    - Clause-bounded coordinated list negation ("no fever, chest pain, shortness of breath, or vomiting")
-//      with affirmative predicate reset detection ("no fever, but patient has chest pain")
-//    - Post-position ASL topic-comment & clinical charting negation ("chest pain: none", "fever is gone",
-//      "vomiting resolved", "allergies: none")
+// Upgrades in v1.4.6 (Live Continuous-SLR Sample 1 Verification Fix):
+// 1. Unspecified-Site Persistent Pressure or Pain (`id: "persistent_pressure_or_pain"`):
+//    - Recognizes live natural ASL-to-English translations such as "persistent pressure or pain" /
+//      "pain or pressure" / "on-going pressure or pain" WITHOUT fabricating an unstated body site
+//      (never labels as "Chest Pain" unless "chest" is explicitly signed/translated).
+//    - Span-excluded from `chest_pain` so chest-specific phrases ("persistent pain or pressure in the chest")
+//      are never double-counted, and guarded against benign "blood pressure", "peer pressure", "work pressure",
+//      "social pressure", "time pressure", "water/air pressure".
+// 2. Distinct Neurological Red Flags — Separated `confusion` vs. `arousal_wake_deficit`:
+//    - `confusion`: Acute cognitive disorientation ("confusion", "new confusion", "difficulty thinking").
+//    - `arousal_wake_deficit`: Impaired arousal / somnolence ("difficulty waking up", "trouble waking up",
+//      "inability to wake", "hard time staying awake", "unable to stay awake", "unresponsive"),
+//      excluding benign insomnia phrases ("staying awake late", "trouble sleeping").
+// 3. Second-Person & Comparative Idiom Negation Precision:
+//    - Recognizes second-person affirmative clauses ("when you have...", "you are experiencing...")
+//      and prevents comparative idioms ("not like your normal self") from falsely negating downstream symptoms,
+//      while strictly blocking true negations ("no difficulty waking up", "no pressure or pain").
 
 const CLAUSE_CONTRAST_BREAK_REGEX =
   /(?:[.;!?\n]|\b(?:but|however|although|though|except|yet|whereas)\b)/gi;
 
 const NEGATION_CUE_REGEX =
-  /\b(?:no\s+longer|negative\s+for|free\s+of|ruled?\s+out|(?:don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|haven'?t|have\s+not|hasn'?t|has\s+not)\s*(?:have|had|feel|felt|experience|experienced|report|reported)?|no|not|never|without|denies|denied|denying|neither|stopped)\b/gi;
+  /\b(?:no\s+longer|negative\s+for|free\s+of|ruled?\s+out|(?:don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|haven'?t|have\s+not|hasn'?t|has\s+not)\s*(?:have|had|feel|felt|experience|experienced|report|reported)?|no|not(?!\s+like\s+(?:your|my|his|her|their|one'?s|usual|normal)\b)|never|without|denies|denied|denying|neither|stopped)\b/gi;
 
 const AFFIRMATIVE_RESET_REGEX =
-  /\b(?:now\s+(?:has|have|feels?|experiencing)|still\s+(?:has|have|feels?)|also\s+(?:has|have|feels?)|reports?|reporting|complains?\s+of|complaining\s+of|presents?\s+with|presenting\s+with|developed|started\s+having|(?:i|he|she|they|we|patient)\s+(?:have|has|had|feel|feels|felt|am|is|are|got|experience|experiences|experienced|experiencing))\b/i;
+  /\b(?:now\s+(?:has|have|feels?|experiencing)|still\s+(?:has|have|feels?)|also\s+(?:has|have|feels?)|reports?|reporting|complains?\s+of|complaining\s+of|presents?\s+with|presenting\s+with|developed|started\s+having|(?:i|you|he|she|they|we|patient)\s+(?:have|has|had|feel|feels|felt|am|is|are|got|get|gets|experience|experiences|experienced|experiencing))\b/i;
 
 const POST_NEGATION_REGEX =
   /^(?:\s*(?::|-|—|–|is|are|was|were|has|have|now)?\s*(?:none|not\s+present|absent|negative|gone|all\s+gone|resolved|subsided|ruled\s+out|stopped|cleared)\b)/i;
@@ -92,7 +89,7 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Respiratory Distress / Dyspnea",
     regex:
-      /\b(difficulty breathing|trouble breathing|short(?:ness)? of breath|can'?t breathe|cannot breathe|hard to breathe|struggling to breathe|gasping)\b/gi,
+      /\b(difficulty breathing|trouble breathing|short(?:ness)? of breath|can'?t breathe|cannot breathe|hard to breathe|struggling to breathe|gasping(?:\s+for\s+air)?)\b/gi,
     redFlag: true
   },
   {
@@ -100,7 +97,16 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Chest Pain / Thoracic Pressure",
     regex:
-      /\b(chest (?:feels )?(?:tight|tightness|pain|pressure|squeezing|hurts|burning)|(?:(?:persistent|on-?going|ongoing|constant|crushing)\s+)?(?:pain|pressure|tightness)(?:\s+or\s+(?:pain|pressure|tightness))?\s+in\s+(?:the\s+|my\s+)?chest)\b/gi,
+      /\b(chest\s+(?:feels\s+|is\s+)?(?:tight|tightness|pain(?:ful)?|pressure|squeezing|hurts?|aching|burning)|(?:(?:persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing|severe|heavy)\s+)?(?:pain|pressure|tightness)(?:\s+(?:or|and)\s+(?:pain|pressure|tightness))?\s+in\s+(?:the\s+|my\s+|your\s+|his\s+|her\s+)?chest)\b/gi,
+    redFlag: true
+  },
+  {
+    id: "persistent_pressure_or_pain",
+    tier: "P0",
+    excludeOverlappingFrom: ["chest_pain"],
+    label: "Persistent Pressure or Pain",
+    regex:
+      /\b((?:(?:persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing|severe)\s+)?(?:(?<!blood[\s-])(?<!peer[\s-])(?<!social[\s-])(?<!work[\s-])(?<!time[\s-])(?<!academic[\s-])(?<!financial[\s-])(?<!family[\s-])(?<!water[\s-])(?<!air[\s-])(?<!tire[\s-])pressure\s+(?:or|and)\s+pain|pain\s+(?:or|and)\s+pressure)|(?:severe|excruciating|unbearable|sharp|persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing)\s+pain|(?:persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing)\s+(?!blood\b|peer\b|social\b|work\b|time\b|academic\b|financial\b|family\b|water\b|air\b|tire\b)(?<!blood[\s-])(?<!peer[\s-])(?<!social[\s-])(?<!work[\s-])(?<!time[\s-])pressure)\b/gi,
     redFlag: true
   },
   {
@@ -108,7 +114,15 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Altered Mental Status / Confusion",
     regex:
-      /\b(new confusion|confused|confusion|difficulty thinking|trouble thinking|inability to wake|unable to wake|hard (?:time )?waking up|hard to wake(?: up)?|(?:hard time |trouble |difficulty |unable to )staying awake|staying awake|can'?t stay awake|can'?t wake up|unresponsive)\b/gi,
+      /\b(new confusion|acute confusion|confused|confusion|disoriented|disorientation|delirious|delirium|(?:difficulty|trouble|hard(?:\s+time)?)\s+thinking|can'?t\s+think\s+clearly)\b/gi,
+    redFlag: true
+  },
+  {
+    id: "arousal_wake_deficit",
+    tier: "P0",
+    label: "Difficulty Waking / Inability to Stay Awake",
+    regex:
+      /\b((?:difficulty|trouble|hard(?:\s+time)?)\s+waking(?:\s+up)?|(?:inability|unable|hard)\s+to\s+wake(?:\s+up)?|(?:can'?t|cannot|won'?t)\s+wake(?:\s+up)?|(?:difficulty|trouble|hard(?:\s+time)?|inability)\s+staying\s+awake|(?:unable|hard|inability)\s+to\s+stay\s+awake|(?:can'?t|cannot)\s+stay\s+awake|unresponsive)\b/gi,
     redFlag: true
   },
   {
@@ -163,14 +177,6 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Radiation / Hazmat Emergency Exposure",
     regex: /\b(radiation emergency|chemical (?:smoke|burn|exposure)|hazmat)\b/gi,
-    redFlag: true
-  },
-  {
-    id: "generic_severe_pain",
-    tier: "P0",
-    label: "Severe / Persistent Pain",
-    regex:
-      /\b(severe pain|excruciating pain|unbearable pain|sharp pain|persistent pain|on-?going pain)(?!\s+(?:or\s+(?:pain|pressure|tightness)\s+)?in\s+(?:the\s+|my\s+)?chest)\b/gi,
     redFlag: true
   },
 
@@ -311,10 +317,33 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
   const clinicalContext = [];
   const negatedFindings = [];
   const redFlags = [];
+  const matchedSpansById = new Map();
 
   for (const item of SYMPTOM_AND_CLINICAL_PATTERNS) {
-    const matches = [...clean.matchAll(item.regex)];
+    let matches = [...clean.matchAll(item.regex)];
     if (matches.length === 0) continue;
+
+    if (Array.isArray(item.excludeOverlappingFrom) && item.excludeOverlappingFrom.length > 0) {
+      const excludedSpans = item.excludeOverlappingFrom.flatMap(
+        (refId) => matchedSpansById.get(refId) || []
+      );
+      if (excludedSpans.length > 0) {
+        matches = matches.filter((m) => {
+          const mStart = m.index ?? 0;
+          const mEnd = mStart + m[0].length;
+          return !excludedSpans.some(([eStart, eEnd]) => mStart < eEnd && mEnd > eStart);
+        });
+      }
+      if (matches.length === 0) continue;
+    }
+
+    matchedSpansById.set(
+      item.id,
+      matches.map((m) => {
+        const s = m.index ?? 0;
+        return [s, s + m[0].length];
+      })
+    );
 
     const positiveMatch = matches.find(
       (m) => !isNegatedInContext(clean, m.index ?? 0, m[0].length)

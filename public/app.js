@@ -1,4 +1,4 @@
-// SignIntake MD — Main Frontend Controller (v1.4.5 Multi-Sentence Continuous Mode, 1.2s Tail Drain & Preroll Fix)
+// SignIntake MD — Main Frontend Controller (v1.4.6 Multi-Sentence Continuous Mode, 1.2s Tail Drain & Preroll Fix)
 //
 // Root-cause fixes verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime §2)
 // and line-by-line diff against v1.4:
@@ -2841,7 +2841,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
 
   clearUiDiagLog();
   appendUiDiagLine(
-    `[+0.00s] SYS · session.init · v1.4.5 mode=${controllerMode} sdp=audio_first_video_sendonly capture=play_then_captureStream_30${
+    `[+0.00s] SYS · session.init · v1.4.6 mode=${controllerMode} sdp=audio_first_video_sendonly capture=play_then_captureStream_30${
       isLoopback ? ` (${disclaimerText})` : " (Live Webcam Beta)"
     }`
   );
