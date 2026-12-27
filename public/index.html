@@ -100,7 +100,7 @@
         <div class="model-picker-wrap">
           <label for="iris-model-select">IRIS 5 Model</label>
           <select id="iris-model-select" aria-label="Select Sign-Speak IRIS 5 recognition model">
-            <option value="iris.5.gaze" selected>iris.5.gaze (Highest Clinical Accuracy)</option>
+            <option value="iris.5.gaze" selected>iris.5.gaze (Recommended · Best Clinical &amp; Multi-Sentence Accuracy)</option>
             <option value="iris.5.glance">iris.5.glance (Balanced Triage)</option>
             <option value="iris.5.view">iris.5.view (Live Captioning)</option>
             <option value="iris.5.glimpse">iris.5.glimpse (Fastest Preview)</option>
@@ -197,7 +197,7 @@
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Mints a 60-second single-use <code>s8k_cs_...</code> secret via <code>/api/realtime-token</code>, starts <code>video.play()</code> before <code>video.captureStream(30)</code>, negotiates official Sign-Speak <code>m=audio</code> + <code>m=video (sendonly)</code> SDP order, logs all <code>outbound-rtp</code> entries &amp; media state, and awaits <code>slr.transcript.done</code>.
+            Mints a 60-second <code>s8k_cs_...</code> secret (default <code>iris.5.gaze</code> + <code>continuous: true</code>), starts <code>video.play()</code> before <code>video.captureStream(30)</code>, negotiates <code>m=audio</code> + <code>m=video (sendonly)</code>, sends <code>slr.start</code> with <code>preroll_frames: 30</code>, drains <code>1.2s</code> after clip end before <code>slr.stop</code>, and awaits <code>slr.transcript.done</code>.
           </p>
 
           <div class="live-mode-split">
@@ -248,8 +248,15 @@
                 </small>
               </div>
 
+              <label class="loopback-continuous-toggle" for="webrtc-continuous-checkbox">
+                <input type="checkbox" id="webrtc-continuous-checkbox" checked />
+                <span>
+                  <strong>Multi-Sentence Continuous Mode</strong> (<code>continuous: true</code> · locks every sentence across pauses, $0 extra fee)
+                </span>
+              </label>
+
               <div id="loopback-cost-estimate" class="loopback-cost-note" aria-live="polite">
-                Est. WebRTC cost (28s): ~$0.28 (1.12 credits) on iris.5.gaze · ≤60s guardrail active
+                Est. WebRTC cost (28s): ~$0.28 (1.12 credits) on iris.5.gaze · Continuous ON · ≤60s guardrail
               </div>
 
               <button type="button" id="start-loopback-btn" class="btn btn-outline">
@@ -274,7 +281,7 @@
             </div>
           </div>
 
-          <!-- v1.4.4 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
+          <!-- v1.4.5 Raw DataChannel & Outbound RTP Diagnostics Log (Zero Tokens / Keys Logged) -->
           <div id="webrtc-diag-panel" class="webrtc-diag-panel" role="region" aria-label="WebRTC DataChannel Event Diagnostics">
             <div class="webrtc-diag-header">
               <span class="diag-label">sign-speak-events DataChannel &amp; RTP Frame Log (Zero Tokens Logged)</span>

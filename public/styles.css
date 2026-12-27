@@ -1,4 +1,4 @@
-/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4.2 Release) */
+/* SignIntake MD — Clean Daylight Clinical Workstation Stylesheet (v1.4.5 Release) */
 
 :root {
   --bg-page: #f3f6f9;
@@ -554,6 +554,25 @@ input[type="text"] {
 .loopback-privacy-hint {
   font-size: 0.78rem;
   color: var(--ink-muted);
+}
+
+.loopback-continuous-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.81rem;
+  line-height: 1.38;
+  color: var(--ink-primary);
+  background: #ffffff;
+  border: 1px solid var(--border-color);
+  border-radius: 5px;
+  padding: 6px 9px;
+  cursor: pointer;
+}
+
+.loopback-continuous-toggle input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--teal-primary);
 }
 
 .loopback-cost-note {
