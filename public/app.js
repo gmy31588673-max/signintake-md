@@ -1,4 +1,4 @@
-// SignIntake MD — Main Frontend Controller (v1.5.0 Verified 30fps Multi-Sentence Continuous Default, SDP 300/750/900 Bitrate Grafting, Admitted 0.0s Rewind+Rebind, Adaptive 480p High-BPP Guard & ?rtcStable=0 A/B Switch)
+// SignIntake MD — Main Frontend Controller (v1.5.1 H.264 Hardware Codec Priority, CPU-Aware 480x270@30fps Latch & Early CPU Self-Rescue, Zero-Reflow Streaming UI, Client-vs-Server Attribution Verdict & 30fps Continuous Default)
 //
 // Root-cause fixes verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime §2)
 // and line-by-line diff against v1.4:
@@ -51,10 +51,13 @@ export const DEFAULT_SDP_MAX_BITRATE_KBPS = 900;
 // - Adaptive high-BPP floor steps 640x360 -> 480x270 (`scaleResolutionDownBy = 4/3`, +78% bits/pixel) only if sustained availBr < 400 kbps, blocking 320x180 collapse.
 export const DEFAULT_DEGRADATION_PREFERENCE = "maintain-resolution";
 export const DEFAULT_VIDEO_CONTENT_HINT = "";
-export const ADAPTIVE_480P_SCALE_DOWN = Number((4 / 3).toFixed(4)); // 1.3333 -> 480x270
+export const DEFAULT_VIDEO_CODEC_PREFERENCE = "h264"; // v1.5.1: prefer GPU-accelerated H.264 (42e01f/42001f) with VP8 fallback intact
+export const ADAPTIVE_480P_SCALE_DOWN = Number((4 / 3).toFixed(4)); // 1.3333 -> 480x270 (-43.75% pixels)
 export const DEFAULT_VIDEO_MAX_BITRATE_BPS = 900_000; // 900 kbps ceiling matching x-google-max-bitrate=900
 export const STAGE1_CLAMP_MAX_BITRATE_BPS = 720_000; // 720 kbps Stage-1 queue-drain ceiling
-export const RETRY_VIDEO_MAX_BITRATE_BPS = 750_000; // 750 kbps Stage-2 bounded 1/1 auto-reopen ceiling
+export const RETRY_VIDEO_MAX_BITRATE_BPS = 750_000; // 750 kbps Stage-2 bounded 1/1 bandwidth auto-reopen ceiling
+export const CPU_SAFE_480P_MAX_BITRATE_BPS = 680_000; // 680 kbps @ 480x270@30fps (+35% higher BPP than 640p@900k, -44% pixel CPU)
+export const MAX_CPU_REOPEN_PROGRESS_RATIO = 0.35; // Early <35% clip progress cap for Stage-2 CPU 480p auto-reopen
 export const TARGET_MIN_SIGNING_WIDTH = 640;
 export const MAX_BANDWIDTH_AUTO_RETRIES = 1;
 
@@ -69,6 +72,13 @@ export const VIDEO_ENCODING_PROFILES = {
   adaptive_480p: {
     name: "adaptive_480p",
     maxBitrate: RETRY_VIDEO_MAX_BITRATE_BPS,
+    maxFramerate: DEFAULT_WEBRTC_FPS,
+    scaleResolutionDownBy: ADAPTIVE_480P_SCALE_DOWN,
+    degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
+  },
+  cpu_safe_480p: {
+    name: "cpu_safe_480p",
+    maxBitrate: CPU_SAFE_480P_MAX_BITRATE_BPS,
     maxFramerate: DEFAULT_WEBRTC_FPS,
     scaleResolutionDownBy: ADAPTIVE_480P_SCALE_DOWN,
     degradationPreference: DEFAULT_DEGRADATION_PREFERENCE
@@ -233,6 +243,14 @@ export function resolveWebRtcRuntimeConfig(
   const contentHint =
     hintParam === "detail" || hintParam === "motion" ? hintParam : DEFAULT_VIDEO_CONTENT_HINT;
 
+  const codecParam = (params.get("rtcCodec") ?? "").trim().toLowerCase();
+  const codecPref =
+    codecParam === "h264" || codecParam === "vp8" || codecParam === "auto"
+      ? codecParam
+      : rtcStable
+      ? DEFAULT_VIDEO_CODEC_PREFERENCE
+      : "auto";
+
   let continuousOverride = null;
   if (params.has("rtcContinuous")) {
     const cVal = (params.get("rtcContinuous") ?? "").trim().toLowerCase();
@@ -270,16 +288,18 @@ export function resolveWebRtcRuntimeConfig(
   const disabledFeatures = rtcStable
     ? []
     : [
+        "h264_hardware_codec_preference",
         "sdp_fmtp_bitrate_hints_300_750_900",
         "sender_maxBitrate_900k",
         ...(degradeMode === "browser-default"
           ? ["degradationPreference_and_adaptive_480p"]
           : []),
         "admitted_reset_to_0s_and_preroll_0_reverted_to_preroll_30",
-        "stage1_stage2_bandwidth_self_rescue"
+        "stage1_stage2_bandwidth_self_rescue",
+        "cpu_480p_step_down_and_self_rescue"
       ];
 
-  const summary = `rtcStable=${rtcStable ? "ON(1)" : "OFF(0·baseline)"} fps=${fps} preroll=${prerollFrames} admittedReset0=${admittedResetToZero} degrade=${degradeMode} hint=${
+  const summary = `rtcStable=${rtcStable ? "ON(1)" : "OFF(0·baseline)"} fps=${fps} codecPref=${codecPref} preroll=${prerollFrames} admittedReset0=${admittedResetToZero} degrade=${degradeMode} hint=${
     contentHint || "default(kRealtimeVideo)"
   } sdpFmtp=${
     sdpBitrateHintsEnabled ? `${minBitrateKbps}/${startBitrateKbps}/${maxBitrateKbps}kbps` : "off"
@@ -288,6 +308,7 @@ export function resolveWebRtcRuntimeConfig(
   return {
     rtcStable,
     fps,
+    codecPref,
     prerollFrames,
     admittedResetToZero,
     degradeMode,
@@ -531,6 +552,7 @@ export function createRealtimeProtocolController({
   let longestObservedText = "";
   let deltaCount = 0;
   let closed = false;
+  const lockedFinalSegKeys = new Set();
   const startedAtMs = nowMs();
   const diagEntries = [];
 
@@ -928,10 +950,24 @@ export function createRealtimeProtocolController({
           }
         }
 
-        const finalSegCount = segments.filter((s) => s && s.status === "final").length;
+        const newlyLocked = [];
+        const finalSegCount = segments.filter((s) => {
+          if (!s || s.status !== "final") return false;
+          const key = `${s.id || ""}:${Number(s.start || 0).toFixed(2)}-${Number(s.end || 0).toFixed(2)}:${String(s.text || "").trim()}`;
+          if (!lockedFinalSegKeys.has(key)) {
+            lockedFinalSegKeys.add(key);
+            newlyLocked.push(
+              `${String(s.id || "seg").slice(0, 10)}[${Number(s.start || 0).toFixed(1)}-${Number(
+                s.end || 0
+              ).toFixed(1)}s:"${String(s.text || "").trim().slice(0, 34)}"]`
+            );
+          }
+          return true;
+        }).length;
+        const lockNote = newlyLocked.length > 0 ? ` newLock=${newlyLocked.join("+")}` : "";
         const segMeta =
           finalSegCount > 0
-            ? `segs=${segments.length}(final=${finalSegCount})`
+            ? `segs=${segments.length}(final=${finalSegCount})${lockNote}`
             : `segs=${segments.length}`;
         const keysList = Object.keys(msg).join(",");
         const preview = text
@@ -1145,6 +1181,20 @@ function escapeHtml(str) {
     .replace(/"/g, "&quot;");
 }
 
+let pendingDiagRafId = null;
+
+function flushUiDiagLogDom() {
+  if (pendingDiagRafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+    window.cancelAnimationFrame(pendingDiagRafId);
+  }
+  pendingDiagRafId = null;
+  const box = el("webrtc-diag-log");
+  if (box && state.webrtcDiagLines.length > 0) {
+    box.textContent = state.webrtcDiagLines.join("\n");
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
 function appendUiDiagLine(rawLine) {
   const safeLine = redactSecretsInDiagText(rawLine);
   state.webrtcDiagLines.push(safeLine);
@@ -1152,13 +1202,29 @@ function appendUiDiagLine(rawLine) {
     state.webrtcDiagLines = state.webrtcDiagLines.slice(-240);
   }
   const box = el("webrtc-diag-log");
-  if (box) {
+  if (!box) return;
+  if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+    if (pendingDiagRafId === null) {
+      pendingDiagRafId = window.requestAnimationFrame(() => {
+        pendingDiagRafId = null;
+        const target = el("webrtc-diag-log");
+        if (target && state.webrtcDiagLines.length > 0) {
+          target.textContent = state.webrtcDiagLines.join("\n");
+          target.scrollTop = target.scrollHeight;
+        }
+      });
+    }
+  } else {
     box.textContent = state.webrtcDiagLines.join("\n");
     box.scrollTop = box.scrollHeight;
   }
 }
 
 function clearUiDiagLog(placeholder = "") {
+  if (pendingDiagRafId !== null && typeof window !== "undefined" && typeof window.cancelAnimationFrame === "function") {
+    window.cancelAnimationFrame(pendingDiagRafId);
+  }
+  pendingDiagRafId = null;
   state.webrtcDiagLines = [];
   const box = el("webrtc-diag-log");
   if (box) {
@@ -2616,10 +2682,160 @@ export async function applyVideoSenderEncodingPolicy(
   };
 }
 
+// Reorders video transceiver codecs before `createOffer()` so GPU-accelerated H.264 (`42e01f`/`42001f`)
+// is negotiated ahead of CPU-heavy software `libvpx` VP8, while preserving VP8/VP9/AV1 + RTX/RED/ULPFEC
+// at the tail so SDP negotiation never fails and intersecting with receiver capabilities per W3C webrtc-pc #2888/#2937.
+export function applyVideoCodecPreference(
+  videoTransceiver,
+  {
+    codecPref = DEFAULT_VIDEO_CODEC_PREFERENCE,
+    getSenderCapabilities = null,
+    getReceiverCapabilities = null,
+    logNote = null,
+    tag = "sender.codec_pref"
+  } = {}
+) {
+  const pref = String(codecPref || "auto").trim().toLowerCase();
+  if (!pref || pref === "auto") {
+    const summary = "codecPref=auto (browser-default VP8/H264 order)";
+    if (typeof logNote === "function" && tag) logNote(tag, summary);
+    return { applied: false, codecPref: "auto", orderedCodecs: [], summary };
+  }
+
+  if (!videoTransceiver || typeof videoTransceiver.setCodecPreferences !== "function") {
+    const summary = `codecPref=${pref} skipped (setCodecPreferences_unavailable)`;
+    if (typeof logNote === "function" && tag) logNote(tag, summary);
+    return { applied: false, codecPref: pref, orderedCodecs: [], summary };
+  }
+
+  const senderCaps =
+    typeof getSenderCapabilities === "function"
+      ? getSenderCapabilities()
+      : typeof globalThis.RTCRtpSender !== "undefined" &&
+        typeof globalThis.RTCRtpSender.getCapabilities === "function"
+      ? globalThis.RTCRtpSender.getCapabilities("video")
+      : null;
+  const receiverCaps =
+    typeof getReceiverCapabilities === "function"
+      ? getReceiverCapabilities()
+      : typeof globalThis.RTCRtpReceiver !== "undefined" &&
+        typeof globalThis.RTCRtpReceiver.getCapabilities === "function"
+      ? globalThis.RTCRtpReceiver.getCapabilities("video")
+      : null;
+
+  const senderCodecs = Array.isArray(senderCaps?.codecs) ? senderCaps.codecs : [];
+  const receiverCodecs = Array.isArray(receiverCaps?.codecs) ? receiverCaps.codecs : [];
+  if (senderCodecs.length === 0 && receiverCodecs.length === 0) {
+    const summary = `codecPref=${pref} skipped (capabilities_empty)`;
+    if (typeof logNote === "function" && tag) logNote(tag, summary);
+    return { applied: false, codecPref: pref, orderedCodecs: [], summary };
+  }
+
+  const senderMimes = new Set(
+    senderCodecs.map((c) => String(c?.mimeType || "").toLowerCase()).filter(Boolean)
+  );
+  // Start from receiver-compatible capabilities intersected with sender mimeTypes (avoids Chrome sendonly profile throw)
+  const basePool =
+    receiverCodecs.length > 0 && senderMimes.size > 0
+      ? receiverCodecs.filter((c) => senderMimes.has(String(c?.mimeType || "").toLowerCase()))
+      : senderCodecs.length > 0
+      ? senderCodecs
+      : receiverCodecs;
+
+  const scoreH264Profile = (fmtp = "") => {
+    const f = String(fmtp || "").toLowerCase();
+    const pkt1 = f.includes("packetization-mode=1") ? 0 : 10;
+    if (f.includes("profile-level-id=42e01f")) return 1 + pkt1;
+    if (f.includes("profile-level-id=42001f")) return 2 + pkt1;
+    if (f.includes("profile-level-id=42e0")) return 3 + pkt1;
+    if (f.includes("profile-level-id=4200")) return 4 + pkt1;
+    if (f.includes("profile-level-id=4d00")) return 5 + pkt1;
+    return 8 + pkt1;
+  };
+
+  const sortPool = (pool) => {
+    const wantedMime = pref === "vp8" ? "video/vp8" : "video/h264";
+    const preferred = [];
+    const rest = [];
+    for (const c of pool) {
+      const mime = String(c?.mimeType || "").toLowerCase();
+      if (mime === wantedMime) {
+        preferred.push(c);
+      } else {
+        rest.push(c);
+      }
+    }
+    if (preferred.length === 0) {
+      return { ordered: pool, hasPreferred: false };
+    }
+    if (wantedMime === "video/h264") {
+      preferred.sort((a, b) => scoreH264Profile(a?.sdpFmtpLine) - scoreH264Profile(b?.sdpFmtpLine));
+    }
+    return { ordered: [...preferred, ...rest], hasPreferred: true };
+  };
+
+  const primaryAttempt = sortPool(basePool);
+  if (!primaryAttempt.hasPreferred) {
+    const summary = `codecPref=${pref} skipped (preferred_codec_absent_in_capabilities)`;
+    if (typeof logNote === "function" && tag) logNote(tag, summary);
+    return { applied: false, codecPref: pref, orderedCodecs: [], summary };
+  }
+
+  let applied = false;
+  let finalOrdered = primaryAttempt.ordered;
+  let errNote = "";
+  try {
+    videoTransceiver.setCodecPreferences(primaryAttempt.ordered);
+    applied = true;
+  } catch (firstErr) {
+    if (senderCodecs.length > 0 && basePool !== senderCodecs) {
+      const fallbackAttempt = sortPool(senderCodecs);
+      if (fallbackAttempt.hasPreferred) {
+        try {
+          videoTransceiver.setCodecPreferences(fallbackAttempt.ordered);
+          finalOrdered = fallbackAttempt.ordered;
+          applied = true;
+          errNote = " (senderCaps_fallback)";
+        } catch (secondErr) {
+          errNote = ` (rejected:${secondErr?.name || firstErr?.name || "err"})`;
+        }
+      }
+    } else {
+      errNote = ` (rejected:${firstErr?.name || "err"})`;
+    }
+  }
+
+  const labelCodec = (c) => {
+    const mime = String(c?.mimeType || "");
+    const short = mime.includes("/") ? mime.split("/")[1] : mime;
+    const prof = /profile-level-id=([0-9a-f]+)/i.exec(String(c?.sdpFmtpLine || ""));
+    return prof ? `${short}(${prof[1]})` : short;
+  };
+  const uniqueLabels = [];
+  for (const c of finalOrdered) {
+    const lbl = labelCodec(c);
+    if (
+      lbl &&
+      !["rtx", "red", "ulpfec", "flexfec-03"].includes(lbl.toLowerCase()) &&
+      !uniqueLabels.includes(lbl)
+    ) {
+      uniqueLabels.push(lbl);
+    }
+  }
+  const summary = `codecPref=${pref} applied=${applied} order=[${uniqueLabels.slice(0, 6).join(",")}]${errNote}`;
+  if (typeof logNote === "function" && tag) logNote(tag, summary);
+  return {
+    applied,
+    codecPref: pref,
+    orderedCodecs: applied ? finalOrdered : [],
+    summary
+  };
+}
+
 // Configures RTCPeerConnection media sections per official Sign-Speak `/v1/realtime/calls` spec:
 // 1. Prepends `pc.addTransceiver("audio")` FIRST so m-line #0 is audio (when no audio track exists).
 // 2. Attaches `primaryTrack` SECOND via `pc.addTrack()` so m-line #1 is video (`direction = "sendonly"`).
-// 3. Applies `v1.4.9` sender encoding policy (or unpinned baseline when `rtcStable=false`).
+// 3. Applies `v1.5.1` H.264 hardware codec preference + sender encoding policy (or unpinned baseline when `rtcStable=false`).
 export async function configurePeerMediaTransceivers(
   pc,
   mediaStream,
@@ -2628,6 +2844,7 @@ export async function configurePeerMediaTransceivers(
     videoDirection = "sendonly",
     encodingProfile = "primary",
     rtcStable = true,
+    codecPref = undefined,
     degradeMode = "adaptive",
     maxBitrate = undefined,
     maxFramerate = undefined,
@@ -2687,6 +2904,17 @@ export async function configurePeerMediaTransceivers(
     } catch {}
   }
 
+  const effectiveCodecPref =
+    codecPref !== undefined
+      ? codecPref
+      : rtcStable
+      ? DEFAULT_VIDEO_CODEC_PREFERENCE
+      : "auto";
+  const codecPreference = applyVideoCodecPreference(videoTransceiver, {
+    codecPref: effectiveCodecPref,
+    logNote
+  });
+
   const encodingPolicy = await applyVideoSenderEncodingPolicy(sender, primaryTrack, {
     profile: encodingProfile,
     rtcStable,
@@ -2726,6 +2954,7 @@ export async function configurePeerMediaTransceivers(
     track: primaryTrack,
     audioTransceiver,
     videoTransceiver,
+    codecPreference,
     encodingPolicy
   };
 }
@@ -2902,7 +3131,12 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
     qualityLimitationReason: null,
     qualityLimitationDurations: null,
     qualityLimitationResolutionChanges: null,
+    cpuLimDurationSec: null,
+    bwLimDurationSec: null,
+    cpuLimDeltaSec: null,
     encoderImplementation: null,
+    powerEfficient: null,
+    scalabilityMode: null,
     codecMimeType: null,
     codecShortName: null,
     codecFmtp: null,
@@ -2912,6 +3146,8 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
     firCount: null,
     retransmittedPacketsSent: null,
     totalEncodeTime: null,
+    cumAvgEncodeMs: null,
+    intervalEncodeMs: null,
     avgEncodeMs: null,
     availableOutgoingBitrate: null,
     availableOutgoingBitrateKbps: null,
@@ -3109,7 +3345,9 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
           : null,
       totalEncodeTime,
       avgEncodeMs,
-      encoderImplementation: report.encoderImplementation || null
+      encoderImplementation: report.encoderImplementation || null,
+      powerEfficient: typeof report.powerEfficient === "boolean" ? report.powerEfficient : null,
+      scalabilityMode: report.scalabilityMode || null
     };
     snapshot.allOutboundReports.push(entry);
 
@@ -3137,12 +3375,20 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
       }
       if (entry.qualityLimitationDurations) {
         snapshot.qualityLimitationDurations = entry.qualityLimitationDurations;
+        snapshot.cpuLimDurationSec = Number(entry.qualityLimitationDurations.cpu || 0);
+        snapshot.bwLimDurationSec = Number(entry.qualityLimitationDurations.bandwidth || 0);
       }
       if (entry.qualityLimitationResolutionChanges !== null) {
         snapshot.qualityLimitationResolutionChanges = entry.qualityLimitationResolutionChanges;
       }
       if (entry.encoderImplementation) {
         snapshot.encoderImplementation = entry.encoderImplementation;
+      }
+      if (entry.powerEfficient !== null) {
+        snapshot.powerEfficient = entry.powerEfficient;
+      }
+      if (entry.scalabilityMode) {
+        snapshot.scalabilityMode = entry.scalabilityMode;
       }
       if (entry.codecMimeType) snapshot.codecMimeType = entry.codecMimeType;
       if (entry.codecShortName) snapshot.codecShortName = entry.codecShortName;
@@ -3155,7 +3401,10 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
         snapshot.retransmittedPacketsSent = entry.retransmittedPacketsSent;
       }
       if (entry.totalEncodeTime !== null) snapshot.totalEncodeTime = entry.totalEncodeTime;
-      if (entry.avgEncodeMs !== null) snapshot.avgEncodeMs = entry.avgEncodeMs;
+      if (entry.avgEncodeMs !== null) {
+        snapshot.cumAvgEncodeMs = entry.avgEncodeMs;
+        snapshot.avgEncodeMs = entry.avgEncodeMs;
+      }
     }
   }
 
@@ -3208,6 +3457,26 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
       if (dEnc > 0 && dQp >= 0) {
         snapshot.avgQp = Number((dQp / dEnc).toFixed(1));
       }
+    }
+    if (
+      snapshot.totalEncodeTime !== null &&
+      typeof prevSample.totalEncodeTime === "number" &&
+      typeof prevSample.framesEncoded === "number"
+    ) {
+      const dEnc = snapshot.framesEncoded - prevSample.framesEncoded;
+      const dEncTime = snapshot.totalEncodeTime - prevSample.totalEncodeTime;
+      if (dEnc > 0 && dEncTime >= 0) {
+        snapshot.intervalEncodeMs = Number(((dEncTime / dEnc) * 1000).toFixed(2));
+        snapshot.avgEncodeMs = snapshot.intervalEncodeMs;
+      }
+    }
+    if (
+      snapshot.cpuLimDurationSec !== null &&
+      typeof prevSample.cpuLimDurationSec === "number"
+    ) {
+      snapshot.cpuLimDeltaSec = Number(
+        Math.max(0, snapshot.cpuLimDurationSec - prevSample.cpuLimDurationSec).toFixed(2)
+      );
     }
   }
 
@@ -3267,12 +3536,14 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
             lim = ` lim=${r.qualityLimitationReason}${durDetail}`;
           }
         }
-        const encMsTxt = r.avgEncodeMs !== null ? ` encMs=${r.avgEncodeMs}ms` : "";
+        const dispEncMs = snapshot.intervalEncodeMs ?? r.avgEncodeMs;
+        const encMsTxt = dispEncMs !== null ? ` encMs=${dispEncMs}ms` : "";
         const kfPliTxt =
           r.keyFramesEncoded !== null || r.pliCount !== null || r.nackCount !== null
             ? ` kf=${r.keyFramesEncoded ?? 0}/pli=${r.pliCount ?? 0}/nack=${r.nackCount ?? 0}`
             : "";
-        const encImpl = r.encoderImplementation ? ` enc=${r.encoderImplementation}` : "";
+        const pwrTxt = r.powerEfficient !== null ? `(pwrEff=${r.powerEfficient})` : "";
+        const encImpl = r.encoderImplementation ? ` enc=${r.encoderImplementation}${pwrTxt}` : pwrTxt ? ` ${pwrTxt}` : "";
         return `[#${r.index} ${r.kind} mid=${r.mid ?? "?"} ssrc=${r.ssrc ?? "?"}${codecTxt} framesEnc=${
           r.framesEncoded
         } framesSent=${r.framesSent} pkts=${r.packetsSent} bytes=${r.bytesSent}${res}${qpTxt}${lim}${encMsTxt}${kfPliTxt}${encImpl}]`;
@@ -3293,6 +3564,90 @@ export async function readOutboundVideoStats(pc, prevSample = null) {
 //   blocking `320x180` collapse), and restores `640x360` when `availBr >= 560 kbps` for 2 polls.
 // - Stage 1 & Stage 2 Bounded Self-Rescue (`MAX_BANDWIDTH_AUTO_RETRIES = 1`): clamps in-place on Poll 1 of `< floorWidth`
 //   (e.g. `320x180`) and auto-reopens at most ONCE (`1/1`) if `< floorWidth` or severe starvation persists.
+export function summarizeSessionTransportAttribution({
+  finalSnap = null,
+  expectedDurationSec = 28,
+  sessionFps = DEFAULT_WEBRTC_FPS,
+  peakEncMs = null,
+  minMeasuredFps = null,
+  cpuLatched480p = false,
+  adaptiveStepped480p = false
+} = {}) {
+  const safeFps = Math.max(15, Number(sessionFps) || 30);
+  const safeDur = Math.max(1, Number(expectedDurationSec) || 28);
+  const expectedFrames = Math.max(1, Math.round(safeDur * safeFps));
+  const framesSent = Number(finalSnap?.framesSent || 0);
+  const deliveryRatioPct = Number(((framesSent / expectedFrames) * 100).toFixed(1));
+  const cpuLimSec = Number(finalSnap?.qualityLimitationDurations?.cpu || 0);
+  const bwLimSec = Number(finalSnap?.qualityLimitationDurations?.bandwidth || 0);
+  const resChanges =
+    typeof finalSnap?.qualityLimitationResolutionChanges === "number"
+      ? finalSnap.qualityLimitationResolutionChanges
+      : 0;
+  const frameBudgetMs = Number((1000 / safeFps).toFixed(2));
+  const effPeakEncMs =
+    typeof peakEncMs === "number"
+      ? peakEncMs
+      : typeof finalSnap?.avgEncodeMs === "number"
+      ? finalSnap.avgEncodeMs
+      : null;
+
+  const isCpuBottleneck =
+    cpuLimSec >= 0.6 ||
+    finalSnap?.qualityLimitationReason === "cpu" ||
+    (typeof effPeakEncMs === "number" && effPeakEncMs >= frameBudgetMs) ||
+    (!bwLimSec &&
+      safeFps >= 30 &&
+      typeof minMeasuredFps === "number" &&
+      minMeasuredFps > 0 &&
+      minMeasuredFps < 23.0);
+
+  const isBwBottleneck =
+    !isCpuBottleneck &&
+    (bwLimSec >= 1.5 ||
+      finalSnap?.qualityLimitationReason === "bandwidth" ||
+      (typeof finalSnap?.availableOutgoingBitrateKbps === "number" &&
+        finalSnap.availableOutgoingBitrateKbps > 0 &&
+        finalSnap.availableOutgoingBitrateKbps < 350));
+
+  const verdict = isCpuBottleneck
+    ? "LOCAL_CPU_BOTTLENECK"
+    : isBwBottleneck
+    ? "NETWORK_BWE_CONSTRAINED"
+    : "CLEAN_TRANSPORT";
+
+  const codec = finalSnap?.codecShortName || "unknown";
+  const enc = finalSnap?.encoderImplementation || "unknown";
+  const pwr =
+    typeof finalSnap?.powerEfficient === "boolean" ? String(finalSnap.powerEfficient) : "n/a";
+
+  const summary = `verdict=${verdict} framesSent=${framesSent}/${expectedFrames}(${deliveryRatioPct}%) codec=${codec} enc=${enc} pwrEff=${pwr} peakEncMs=${
+    effPeakEncMs !== null ? `${effPeakEncMs}ms` : "n/a"
+  }(budget=${frameBudgetMs}ms) minFps=${
+    minMeasuredFps !== null ? minMeasuredFps : "n/a"
+  } cpuLimSec=${cpuLimSec.toFixed(1)}s bwLimSec=${bwLimSec.toFixed(
+    1
+  )}s resChg=${resChanges} cpuLatched480p=${Boolean(cpuLatched480p)} stepped480p=${Boolean(
+    adaptiveStepped480p
+  )}`;
+
+  return {
+    verdict,
+    framesSent,
+    expectedFrames,
+    deliveryRatioPct,
+    cpuLimSec,
+    bwLimSec,
+    peakEncMs: effPeakEncMs,
+    minMeasuredFps,
+    codec,
+    encoderImplementation: enc,
+    powerEfficient: finalSnap?.powerEfficient ?? null,
+    cpuLatched480p: Boolean(cpuLatched480p),
+    summary
+  };
+}
+
 export function createBandwidthDegradationMonitor({
   enabled = true,
   degradeMode = "adaptive",
@@ -3304,6 +3659,9 @@ export function createBandwidthDegradationMonitor({
   maxAutoRetries = MAX_BANDWIDTH_AUTO_RETRIES,
   getClipProgressRatio = () => 0,
   maxReopenProgressRatio = 0.75,
+  maxCpuReopenProgressRatio = MAX_CPU_REOPEN_PROGRESS_RATIO,
+  maxAdaptiveRestores = 1,
+  initialCpuLatched = false,
   severeBitrateFloorKbps = 180,
   severeFpsFloor = null,
   adaptiveDownBitrateKbps = 360,
@@ -3327,7 +3685,13 @@ export function createBandwidthDegradationMonitor({
       ? severeFpsFloor
       : Math.max(7, Math.floor((Number(sessionFps) || 15) * 0.5));
 
+  const frameBudgetMs = 1000 / Math.max(15, Number(sessionFps) || 30); // 33.33ms at 30fps
+
   let adaptiveStepped480p = degradeMode === "480p";
+  let cpuLatched480p = Boolean(initialCpuLatched && degradeMode === "480p");
+  let adaptiveRestoreCount = 0;
+  let cpuOverloadStreak = 0;
+  let cpuSeverePost480Streak = 0;
   let lowBppStreak = 0;
   let highBppRecoveryStreak = 0;
   let lowResStreak = 0;
@@ -3354,6 +3718,10 @@ export function createBandwidthDegradationMonitor({
       resolvedMinWidth: getActiveFloorWidth(),
       baseMinWidth,
       adaptiveStepped480p,
+      cpuLatched480p,
+      adaptiveRestoreCount,
+      cpuOverloadStreak,
+      cpuSeverePost480Streak,
       lowBppStreak,
       highBppRecoveryStreak,
       lowResStreak,
@@ -3407,9 +3775,31 @@ export function createBandwidthDegradationMonitor({
         ? snap.measuredFps
         : null;
 
+    const encMs =
+      typeof snap.intervalEncodeMs === "number"
+        ? snap.intervalEncodeMs
+        : typeof snap.avgEncodeMs === "number"
+        ? snap.avgEncodeMs
+        : null;
+
     const avgQp = typeof snap.avgQp === "number" ? snap.avgQp : null;
     const isHighQp =
       avgQp !== null && (snap.codecShortName === "H264" ? avgQp >= 36 : avgQp >= 50);
+
+    const isCpuReason =
+      snap.qualityLimitationReason === "cpu" ||
+      (typeof snap.cpuLimDeltaSec === "number" && snap.cpuLimDeltaSec >= 0.35);
+    const isHardCpuOverload =
+      isCpuReason ||
+      (typeof encMs === "number" && encMs >= Number((frameBudgetMs * 0.93).toFixed(1)));
+    const isSoftCpuPressure =
+      isHardCpuOverload ||
+      (typeof encMs === "number" && encMs >= Number((frameBudgetMs * 0.81).toFixed(1))) ||
+      (Number(sessionFps) >= 30 &&
+        !isBwLimited &&
+        Number(snap.framesEncoded || 0) >= 45 &&
+        typeof refFps === "number" &&
+        refFps < 23.5);
 
     const isSevereStarvation =
       isBwLimited &&
@@ -3424,7 +3814,125 @@ export function createBandwidthDegradationMonitor({
       snap.qualityLimitationReason || "none"
     }${refKbps !== null ? ` br=${refKbps}kbps` : ""}${
       availKbps !== null ? ` availBr=${availKbps}kbps` : ""
-    }${avgQp !== null ? ` qp=${avgQp}` : ""}${refFps !== null ? ` fps=${refFps}` : ""}`;
+    }${avgQp !== null ? ` qp=${avgQp}` : ""}${refFps !== null ? ` fps=${refFps}` : ""}${
+      encMs !== null ? ` encMs=${encMs}ms` : ""
+    }`;
+
+    // v1.5.1 CPU Relief Stage-1: Instant 480x270 (-43.75% pixels) + 680kbps high-BPP single-direction latch
+    // Preserves uniform 30fps temporal cadence matching fixed `session.slr.fps: 30` without mid-session 480<->640 oscillation!
+    if (degradeMode === "adaptive" && baseMinWidth >= 600 && !isLowRes && !adaptiveStepped480p) {
+      cpuOverloadStreak = isSoftCpuPressure ? cpuOverloadStreak + 1 : 0;
+      if (isHardCpuOverload || cpuOverloadStreak >= 2) {
+        adaptiveStepped480p = true;
+        cpuLatched480p = true;
+        cpuOverloadStreak = 0;
+        cpuSeverePost480Streak = 0;
+        lowBppStreak = 0;
+        highBppRecoveryStreak = 0;
+        onLog(
+          "rtp.cpu_480p_step_down",
+          `cpu encoder bottleneck at 640x360 (${metricTag}) -> latching scaleResolutionDownBy=${ADAPTIVE_480P_SCALE_DOWN} (480x270@30fps, -44% pixels, maxBr=680kbps, zero 640p bounceback)`
+        );
+        await onAdaptiveScaleStep({
+          scaleResolutionDownBy: ADAPTIVE_480P_SCALE_DOWN,
+          targetLabel: "480x270",
+          reason: "cpu",
+          profile: "cpu_safe_480p",
+          maxBitrate: CPU_SAFE_480P_MAX_BITRATE_BPS,
+          snap,
+          state: getState()
+        });
+        onDegradationWarning({
+          level: "stabilizing",
+          frameWidth: 480,
+          frameHeight: 270,
+          reason: "cpu_480p_fps_guard",
+          measuredBitrateKbps: refKbps,
+          autoRetryCount,
+          maxAutoRetries,
+          message: `WebRTC CPU Cadence Guard (${metricTag}): Latched 480×270 @ ${sessionFps}fps (-44% pixel load) so ASL temporal frame spacing stays uniform.`
+        });
+        warningActive = true;
+        return { action: "cpu_480p_step_down", state: getState() };
+      }
+    }
+
+    // v1.5.1 CPU Relief Stage-2: If ALREADY at 480x270 and severe CPU starvation (`lim=cpu` + `fps < 21` or `encMs >= 36ms`)
+    // persists for >= 2 polls early in clip (`< 35%` progress), cleanly close & auto-reopen ONCE (1/1) at 480x270 from 0.0s.
+    if (adaptiveStepped480p && !stage2Triggered) {
+      const isSeverePost480Cpu =
+        isHardCpuOverload &&
+        ((typeof refFps === "number" && refFps < 21.0) ||
+          (typeof encMs === "number" && encMs >= Number((frameBudgetMs * 1.08).toFixed(1))));
+      cpuSeverePost480Streak = isSeverePost480Cpu ? cpuSeverePost480Streak + 1 : 0;
+
+      if (cpuSeverePost480Streak >= 2) {
+        stage2Triggered = true;
+        const progressRatio = Math.max(0, Number(getClipProgressRatio() || 0));
+        const canCpuReopen = Boolean(
+          allowAutoReopen &&
+            autoRetryCount < maxAutoRetries &&
+            progressRatio < maxCpuReopenProgressRatio
+        );
+
+        if (canCpuReopen) {
+          reopenTriggered = true;
+          warningActive = true;
+          const nextAttempt = autoRetryCount + 1;
+          onLog(
+            "rtp.cpu_stage2_reopen",
+            `severe CPU frame drop persisted at 480x270 (${metricTag}, progress=${Math.round(
+              progressRatio * 100
+            )}%) -> auto-reopening (${nextAttempt}/${maxAutoRetries} max) from 0.0s in cpu_safe_480p`
+          );
+          onDegradationWarning({
+            level: "reopening",
+            retryAttempt: nextAttempt,
+            maxAutoRetries,
+            frameWidth: 480,
+            frameHeight: 270,
+            reason: "cpu_overload",
+            measuredBitrateKbps: refKbps,
+            message: `WebRTC Local CPU Overload (${metricTag}): Auto-reopening once (${nextAttempt}/${maxAutoRetries} max) from 0.0s at stabilized 480×270@${sessionFps}fps...`
+          });
+          await onStage2AutoReopen({
+            snap,
+            retryAttempt: nextAttempt,
+            maxAutoRetries,
+            progressRatio,
+            metricTag,
+            reason: "cpu_overload",
+            reopenProfile: "cpu_safe_480p"
+          });
+          return { action: "cpu_stage2_reopen", state: getState() };
+        }
+
+        degradationLatched = true;
+        warningActive = true;
+        const skipReason =
+          autoRetryCount >= maxAutoRetries
+            ? "retry_cap_reached_1_of_1"
+            : !allowAutoReopen
+            ? "live_camera_no_interrupt"
+            : "clip_past_35pct_cpu_threshold";
+        onLog(
+          "rtp.cpu_degraded_latched",
+          `severe CPU overload at 480x270 (${metricTag}) · reopen skipped (${skipReason}) -> advising background tab closure`
+        );
+        onDegradationWarning({
+          level: "latched",
+          skipReason,
+          autoRetryCount,
+          maxAutoRetries,
+          frameWidth: fw || 480,
+          frameHeight: fh || 270,
+          reason: "cpu_overload",
+          measuredBitrateKbps: refKbps,
+          message: `WebRTC Local CPU Contention (${metricTag}): Close heavy background browser tabs so ${sessionFps}fps ASL encoding stays smooth.`
+        });
+        return { action: "cpu_stage2_latched", skipReason, state: getState() };
+      }
+    }
 
     // Adaptive 640x360 <-> 480x270 High-BPP Floor (prevents blurry 640x360 macroblocks on ~300kbps links while never dropping to 320x180)
     if (degradeMode === "adaptive" && baseMinWidth >= 600 && !isLowRes) {
@@ -3445,6 +3953,9 @@ export function createBandwidthDegradationMonitor({
           await onAdaptiveScaleStep({
             scaleResolutionDownBy: ADAPTIVE_480P_SCALE_DOWN,
             targetLabel: "480x270",
+            reason: "bandwidth",
+            profile: "adaptive_480p",
+            maxBitrate: RETRY_VIDEO_MAX_BITRATE_BPS,
             snap,
             state: getState()
           });
@@ -3461,7 +3972,7 @@ export function createBandwidthDegradationMonitor({
           warningActive = true;
           return { action: "adaptive_480p_step_down", state: getState() };
         }
-      } else {
+      } else if (!cpuLatched480p && !isSoftCpuPressure && adaptiveRestoreCount < maxAdaptiveRestores) {
         const plentyFor640 =
           !isBwLimited &&
           ((availKbps !== null && availKbps >= adaptiveUpBitrateKbps) ||
@@ -3469,14 +3980,18 @@ export function createBandwidthDegradationMonitor({
         highBppRecoveryStreak = plentyFor640 ? highBppRecoveryStreak + 1 : 0;
         if (highBppRecoveryStreak >= 2) {
           adaptiveStepped480p = false;
+          adaptiveRestoreCount += 1;
           highBppRecoveryStreak = 0;
           onLog(
             "rtp.adaptive_640p_restored",
-            `uplink recovered (${metricTag}) -> restoring scaleResolutionDownBy=1.0 (640x360)`
+            `uplink recovered (${metricTag}, restore=${adaptiveRestoreCount}/${maxAdaptiveRestores}) -> restoring scaleResolutionDownBy=1.0 (640x360)`
           );
           await onAdaptiveScaleStep({
             scaleResolutionDownBy: 1.0,
             targetLabel: "640x360",
+            reason: "bandwidth_recovered",
+            profile: "primary",
+            maxBitrate: DEFAULT_VIDEO_MAX_BITRATE_BPS,
             snap,
             state: getState()
           });
@@ -3650,6 +4165,7 @@ export function createOutboundFramesWatchdog({
   onRecovered = () => {},
   rtcStable = true,
   degradeMode = "adaptive",
+  initialCpuLatched = false,
   sessionFps = DEFAULT_WEBRTC_FPS,
   baselineFramesSent = 0,
   sourceVideoWidth = TARGET_MIN_SIGNING_WIDTH,
@@ -3680,10 +4196,13 @@ export function createOutboundFramesWatchdog({
   let lastFramesSent = baselineFramesSent;
   let prevVideoTime = video ? Number(video.currentTime || 0) : null;
   let prevStatsSample = null;
+  let peakEncMs = null;
+  let minMeasuredFps = null;
 
   const bandwidthMonitor = createBandwidthDegradationMonitor({
     enabled: rtcStable,
     degradeMode,
+    initialCpuLatched,
     sessionFps,
     sourceVideoWidth:
       video && Number(video.videoWidth) > 0 ? Number(video.videoWidth) : sourceVideoWidth,
@@ -3691,15 +4210,24 @@ export function createOutboundFramesWatchdog({
     autoRetryCount,
     maxAutoRetries,
     getClipProgressRatio,
-    onAdaptiveScaleStep: async ({ scaleResolutionDownBy, targetLabel }) => {
+    onAdaptiveScaleStep: async ({
+      scaleResolutionDownBy,
+      targetLabel,
+      profile,
+      maxBitrate,
+      reason
+    }) => {
+      const resolvedProfile =
+        profile || (scaleResolutionDownBy > 1.0 ? "adaptive_480p" : "primary");
       await applyVideoSenderEncodingPolicy(sender, sender?.track || track, {
-        profile: scaleResolutionDownBy > 1.0 ? "adaptive_480p" : "primary",
+        profile: resolvedProfile,
         rtcStable,
         degradeMode: scaleResolutionDownBy > 1.0 ? "480p" : "maintain-resolution",
+        maxBitrate,
         maxFramerate: sessionFps,
         scaleResolutionDownBy,
         logNote: onLog,
-        tag: `sender.adaptive_${targetLabel}`
+        tag: reason === "cpu" ? `sender.cpu_latch_${targetLabel}` : `sender.adaptive_${targetLabel}`
       });
     },
     onStage1Stabilize: async ({ scaleResolutionDownBy = 1.0 }) => {
@@ -3723,12 +4251,22 @@ export function createOutboundFramesWatchdog({
 
   function updatePrevStats(snap) {
     if (snap && snap.foundReport) {
+      const curEncMs = snap.intervalEncodeMs ?? snap.avgEncodeMs;
+      if (typeof curEncMs === "number" && curEncMs > 0) {
+        peakEncMs = peakEncMs === null ? curEncMs : Math.max(peakEncMs, curEncMs);
+      }
+      const curFps = snap.framesPerSecond ?? snap.measuredFps;
+      if (typeof curFps === "number" && curFps > 0 && snap.framesEncoded >= 30) {
+        minMeasuredFps = minMeasuredFps === null ? curFps : Math.min(minMeasuredFps, curFps);
+      }
       prevStatsSample = {
         timestampMs: snap.timestampMs,
         bytesSent: snap.bytesSent,
         framesSent: snap.framesSent,
         framesEncoded: snap.framesEncoded,
-        qpSum: snap.qpSum
+        qpSum: snap.qpSum,
+        totalEncodeTime: snap.totalEncodeTime,
+        cpuLimDurationSec: snap.cpuLimDurationSec
       };
     }
   }
@@ -3954,6 +4492,7 @@ export function createOutboundFramesWatchdog({
     runThreeSecondCheck,
     runPostReplaceVerification,
     getBandwidthState: () => bandwidthMonitor.getState(),
+    getTelemetryExtremes: () => ({ peakEncMs, minMeasuredFps }),
     getState: () => ({
       stopped,
       replaceAttempted,
@@ -3961,6 +4500,8 @@ export function createOutboundFramesWatchdog({
       recoveredAfterReplace,
       lastFramesSent,
       baselineFramesSent,
+      peakEncMs,
+      minMeasuredFps,
       bandwidth: bandwidthMonitor.getState()
     })
   };
@@ -3996,6 +4537,7 @@ function clearPendingAutoRetryTimer() {
 }
 
 function teardownWebRtcTransport(restoreSamplePreview = false) {
+  flushUiDiagLogDom();
   if (state.webrtcWatchdog) {
     state.webrtcWatchdog.stop();
     state.webrtcWatchdog = null;
@@ -4265,7 +4807,7 @@ export async function prepareLoopbackMediaStream(
   const dimLabel = rawW && rawH ? `${rawW}x${rawH}, ` : "";
   logMediaNote(
     "media.captured_after_play",
-    `v1.5.0 play() -> captureStream(${sessionFps}) (${dimLabel}${actualDuration.toFixed(
+    `v1.5.1 play() -> captureStream(${sessionFps}) (${dimLabel}${actualDuration.toFixed(
       1
     )}s, rs=${video.readyState}, paused=${Boolean(video.paused)}, rate=${Number(
       video.playbackRate || 1
@@ -4412,7 +4954,7 @@ export async function prepareLoopbackMediaStream(
 
 async function startRealtimeWebRtcSession(
   mode = "camera",
-  { autoRetryAttempt = 0, preserveDiagLog = false } = {}
+  { autoRetryAttempt = 0, autoRetryProfile = null, preserveDiagLog = false } = {}
 ) {
   const isAutoRetry = autoRetryAttempt > 0;
   forceCancelLiveSession(
@@ -4427,7 +4969,18 @@ async function startRealtimeWebRtcSession(
   const isLoopback = mode === "loopback";
   const runtimeCfg = resolveWebRtcRuntimeConfig();
   const sessionFps = runtimeCfg.fps;
-  const encodingProfileName = isAutoRetry ? "retry_conservative" : "primary";
+  const encodingProfileName = isAutoRetry
+    ? autoRetryProfile || "retry_conservative"
+    : "primary";
+  const isCpuSafe480Retry = encodingProfileName === "cpu_safe_480p";
+  const effectiveDegradeMode = isCpuSafe480Retry ? "480p" : runtimeCfg.degradeMode;
+  const effectiveMaxBitrate = !runtimeCfg.rtcStable
+    ? null
+    : isCpuSafe480Retry
+    ? CPU_SAFE_480P_MAX_BITRATE_BPS
+    : isAutoRetry
+    ? RETRY_VIDEO_MAX_BITRATE_BPS
+    : runtimeCfg.senderMaxBitrateBps;
   let loopbackDesc = null;
 
   if (isLoopback) {
@@ -4479,7 +5032,7 @@ async function startRealtimeWebRtcSession(
   }
 
   appendUiDiagLine(
-    `[+0.00s] SYS · session.init · v1.5.0 continuous=${continuousChecked} fps=${sessionFps} mode=${controllerMode} attempt=${
+    `[+0.00s] SYS · session.init · v1.5.1 continuous=${continuousChecked} fps=${sessionFps} mode=${controllerMode} attempt=${
       autoRetryAttempt + 1
     } ${runtimeCfg.summary}${
       runtimeCfg.disabledFeatures.length
@@ -4660,12 +5213,9 @@ async function startRealtimeWebRtcSession(
         videoDirection: "sendonly",
         encodingProfile: encodingProfileName,
         rtcStable: runtimeCfg.rtcStable,
-        degradeMode: runtimeCfg.degradeMode,
-        maxBitrate: runtimeCfg.rtcStable
-          ? isAutoRetry
-            ? RETRY_VIDEO_MAX_BITRATE_BPS
-            : runtimeCfg.senderMaxBitrateBps
-          : null,
+        codecPref: runtimeCfg.codecPref,
+        degradeMode: effectiveDegradeMode,
+        maxBitrate: effectiveMaxBitrate,
         maxFramerate: runtimeCfg.rtcStable ? sessionFps : null,
         contentHint: runtimeCfg.contentHint
       }
@@ -4678,16 +5228,22 @@ async function startRealtimeWebRtcSession(
     };
 
     let reopeningInFlight = false;
-    const triggerBoundedAutoReopen = async ({ retryAttempt, maxAutoRetries, metricTag }) => {
+    const triggerBoundedAutoReopen = async ({
+      retryAttempt,
+      maxAutoRetries,
+      metricTag,
+      reason = "bandwidth",
+      reopenProfile = "retry_conservative"
+    }) => {
       if (reopeningInFlight || activeRunToken !== state.webrtcRunToken) return;
       reopeningInFlight = true;
       appendUiDiagLine(
-        `[auto-retry] SYS · session.reopen_scheduled · Closing degraded session (${metricTag}) via DELETE & relaunching (${retryAttempt}/${maxAutoRetries}) in 350ms...`
+        `[auto-retry] SYS · session.reopen_scheduled · reason=${reason} profile=${reopenProfile} · Closing degraded session (${metricTag}) via DELETE & relaunching (${retryAttempt}/${maxAutoRetries}) in 350ms...`
       );
       await hangupWebRtcCallOnServer(450);
       if (state.webrtcController) {
         state.webrtcController.forceAbort(
-          `Auto-reopening (${retryAttempt}/${maxAutoRetries}) at ${sessionFps}fps...`
+          `Auto-reopening (${retryAttempt}/${maxAutoRetries}, ${reopenProfile}) at ${sessionFps}fps...`
         );
       }
       teardownWebRtcTransport(false);
@@ -4696,6 +5252,7 @@ async function startRealtimeWebRtcSession(
         if (activeRunToken !== state.webrtcRunToken) return;
         startRealtimeWebRtcSession(mode, {
           autoRetryAttempt: retryAttempt,
+          autoRetryProfile: reopenProfile,
           preserveDiagLog: true
         }).catch(() => {});
       }, 350);
@@ -4730,12 +5287,8 @@ async function startRealtimeWebRtcSession(
               await applyVideoSenderEncodingPolicy(videoSender, newTrack, {
                 profile: encodingProfileName,
                 rtcStable: runtimeCfg.rtcStable,
-                degradeMode: runtimeCfg.degradeMode,
-                maxBitrate: runtimeCfg.rtcStable
-                  ? isAutoRetry
-                    ? RETRY_VIDEO_MAX_BITRATE_BPS
-                    : runtimeCfg.senderMaxBitrateBps
-                  : null,
+                degradeMode: effectiveDegradeMode,
+                maxBitrate: effectiveMaxBitrate,
                 maxFramerate: runtimeCfg.rtcStable ? sessionFps : null,
                 contentHint: runtimeCfg.contentHint
               });
@@ -4785,7 +5338,8 @@ async function startRealtimeWebRtcSession(
           video,
           track: videoSender?.track || primaryVideoTrack,
           rtcStable: runtimeCfg.bandwidthSelfRescueEnabled,
-          degradeMode: runtimeCfg.degradeMode,
+          degradeMode: effectiveDegradeMode,
+          initialCpuLatched: isCpuSafe480Retry,
           sessionFps,
           baselineFramesSent: baselineSnap.framesSent,
           sourceVideoWidth,
@@ -4850,6 +5404,8 @@ async function startRealtimeWebRtcSession(
         return syncResult;
       },
       onStopCapture: () => {
+        const extremes = state.webrtcWatchdog ? state.webrtcWatchdog.getTelemetryExtremes() : {};
+        const bwState = state.webrtcWatchdog ? state.webrtcWatchdog.getBandwidthState() : {};
         if (state.webrtcWatchdog) {
           state.webrtcWatchdog.stop();
         }
@@ -4860,6 +5416,16 @@ async function startRealtimeWebRtcSession(
                 "rtp.final_snapshot",
                 `videoFramesSent=${snap.framesSent} videoBytesSent=${snap.bytesSent} · ${snap.perReportSummary}`
               );
+              const attr = summarizeSessionTransportAttribution({
+                finalSnap: snap,
+                expectedDurationSec: isLoopback ? streamDurationSec : 30,
+                sessionFps,
+                peakEncMs: extremes.peakEncMs ?? null,
+                minMeasuredFps: extremes.minMeasuredFps ?? null,
+                cpuLatched480p: Boolean(bwState.cpuLatched480p),
+                adaptiveStepped480p: Boolean(bwState.adaptiveStepped480p)
+              });
+              state.webrtcController.logSystemNote("session.attribution_verdict", attr.summary);
             }
           })
           .catch(() => {});
@@ -4870,25 +5436,36 @@ async function startRealtimeWebRtcSession(
           video.pause();
         }
       },
-      onTranscriptUpdate: ({ text, segments, isFinal, provenance, disclaimerLabel }) => {
-        if (reopeningInFlight) return;
-        const tag = isLoopback ? `[${disclaimerLabel}] ` : "";
-        el("persistent-caption-text").textContent = text
-          ? `${tag}${text}`
-          : "Signing activity detected — decoding...";
-        if (isFinal || text || segments.length > 0) {
-          renderTriageOutput(text, segments, provenance, isFinal);
-        }
-        if (isFinal && isAutoRetry) {
-          const banner = el("webrtc-bandwidth-banner");
-          if (banner && !banner.classList.contains("bw-latched")) {
-            setWebRtcBandwidthBanner(
-              `Auto-Recovery (1/${MAX_BANDWIDTH_AUTO_RETRIES}) Completed: Stabilized ${sessionFps}fps stream finished cleanly.`,
-              "recovered"
-            );
+      onTranscriptUpdate: (() => {
+        let lastInterimTriageRenderMs = 0;
+        return ({ text, segments, isFinal, provenance, disclaimerLabel }) => {
+          if (reopeningInFlight) return;
+          const tag = isLoopback ? `[${disclaimerLabel}] ` : "";
+          el("persistent-caption-text").textContent = text
+            ? `${tag}${text}`
+            : "Signing activity detected — decoding...";
+          const nowTs = Date.now();
+          if (isFinal) {
+            flushUiDiagLogDom();
+            renderTriageOutput(text, segments, provenance, true);
+          } else if (
+            (text || segments.length > 0) &&
+            nowTs - lastInterimTriageRenderMs >= 1_200
+          ) {
+            lastInterimTriageRenderMs = nowTs;
+            renderTriageOutput(text, segments, provenance, false);
           }
-        }
-      },
+          if (isFinal && isAutoRetry) {
+            const banner = el("webrtc-bandwidth-banner");
+            if (banner && !banner.classList.contains("bw-latched")) {
+              setWebRtcBandwidthBanner(
+                `Auto-Recovery (1/${MAX_BANDWIDTH_AUTO_RETRIES}, ${encodingProfileName}) Completed: Stabilized ${sessionFps}fps stream finished cleanly.`,
+                "recovered"
+              );
+            }
+          }
+        };
+      })(),
       onDiagnosticLog: (entry) => {
         appendUiDiagLine(entry.line);
       },
@@ -5048,12 +5625,8 @@ async function startRealtimeWebRtcSession(
     await applyVideoSenderEncodingPolicy(videoSender, videoSender?.track || primaryVideoTrack, {
       profile: encodingProfileName,
       rtcStable: runtimeCfg.rtcStable,
-      degradeMode: runtimeCfg.degradeMode,
-      maxBitrate: runtimeCfg.rtcStable
-        ? isAutoRetry
-          ? RETRY_VIDEO_MAX_BITRATE_BPS
-          : runtimeCfg.senderMaxBitrateBps
-        : null,
+      degradeMode: effectiveDegradeMode,
+      maxBitrate: effectiveMaxBitrate,
       maxFramerate: runtimeCfg.rtcStable ? sessionFps : null,
       contentHint: runtimeCfg.contentHint,
       logNote: (t, s) =>
