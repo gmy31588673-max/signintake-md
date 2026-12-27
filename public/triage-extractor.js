@@ -1,37 +1,72 @@
-// Deterministic, Zero-Hallucination Clinical Intake Field Extractor (v1.4.6 Release)
+// Deterministic, Zero-Hallucination Clinical Intake Field Extractor (v1.4.7 Final Matrix-Verified Release)
 //
-// Upgrades in v1.4.6 (Live Continuous-SLR Sample 1 Verification Fix):
-// 1. Unspecified-Site Persistent Pressure or Pain (`id: "persistent_pressure_or_pain"`):
-//    - Recognizes live natural ASL-to-English translations such as "persistent pressure or pain" /
-//      "pain or pressure" / "on-going pressure or pain" WITHOUT fabricating an unstated body site
-//      (never labels as "Chest Pain" unless "chest" is explicitly signed/translated).
-//    - Span-excluded from `chest_pain` so chest-specific phrases ("persistent pain or pressure in the chest")
-//      are never double-counted, and guarded against benign "blood pressure", "peer pressure", "work pressure",
-//      "social pressure", "time pressure", "water/air pressure".
-// 2. Distinct Neurological Red Flags — Separated `confusion` vs. `arousal_wake_deficit`:
-//    - `confusion`: Acute cognitive disorientation ("confusion", "new confusion", "difficulty thinking").
-//    - `arousal_wake_deficit`: Impaired arousal / somnolence ("difficulty waking up", "trouble waking up",
-//      "inability to wake", "hard time staying awake", "unable to stay awake", "unresponsive"),
-//      excluding benign insomnia phrases ("staying awake late", "trouble sleeping").
-// 3. Second-Person & Comparative Idiom Negation Precision:
-//    - Recognizes second-person affirmative clauses ("when you have...", "you are experiencing...")
-//      and prevents comparative idioms ("not like your normal self") from falsely negating downstream symptoms,
-//      while strictly blocking true negations ("no difficulty waking up", "no pressure or pain").
+// Upgrades in v1.4.7 (Final Comprehensive Negation-Scope & Red-Flag Variant Architecture):
+// 1. Clause-Scoped Two-Tier Negation Engine (`isNegatedInContext`):
+//    - Strips closed parenthetical remarks `(...)` (e.g. "(which is not like before)") and relative
+//      comparison sub-clauses ("which/that is not ...") before evaluating downstream symptoms so an
+//      embedded `not` NEVER leaks across `)` or `,` onto coordinated main-clause symptoms.
+//    - Excludes ALL comparative & identity idioms (`not like before`, `not like usual`, `not like normal`,
+//      `not like oneself`, `not like yourself/myself/himself/herself/themselves`, `not like your/my/... normal/usual self`,
+//      `not acting/feeling/seeming like ...`, `not yourself/oneself`) from acting as symptom negators.
+//    - Splits negation scope cleanly:
+//      * List-capable negators (`no`, `denies`, `without`, `negative for`, `do/does/did/have not have`,
+//        `not having/experiencing/feeling`) span bare noun lists ("no fever, chest pain, or difficulty waking")
+//        until a hard clause break or an affirmative verb/clause reset (`, or have`, `or have`, `or are`,
+//        `or feel`, `or experience`, `or get`, `when you have`, `patient has`, etc.).
+//      * Local predicate `not` / `never` ("not confused", "is not usual") NEVER crosses a comma `,`,
+//        parenthesis `)`, or coordinated verb boundary.
+// 2. Full 4-Category Emergency Red-Flag Coverage (Counted Independently, Zero Anatomical Hallucination):
+//    - Respiratory (`dyspnea`): difficulty/trouble/problems/hard time breathing, shortness/short of breath,
+//      hard to breathe, can't/cannot/unable to breathe, struggling to breathe, gasping (deduplicated as 1).
+//    - Thoracic vs. Site-Unspecified Pressure/Pain (`chest_pain` vs. `persistent_pressure_or_pain`):
+//      `chest_pain` matches only when "chest" is stated ("constant chest pressure or pain", "chest pain",
+//      "chest pressure", "pressure in the chest"); `persistent_pressure_or_pain` captures unlocalized
+//      "pressure or pain", "persistent/constant/on-going pain or pressure" without inventing "chest" and
+//      is suppressed whenever `chest_pain` is positive (zero double-counting, zero blood/peer/work pressure false alarms).
+//    - Cognitive Confusion (`confusion`): confused, confusion, new/acute/sudden confusion, difficulty/trouble
+//      thinking, plus positive behavioural idioms ("not acting like self/yourself", "not like your normal self").
+//    - Arousal / Wake Deficit (`arousal_wake_deficit`, counted separately from `confusion`):
+//      hard time waking (up), difficulty waking (up), trouble waking (up), can't/cannot/unable/inability to wake (up),
+//      hard time staying awake, difficulty/trouble/unable to stay awake, unresponsive (zero insomnia "staying awake late" false alarms).
 
-const CLAUSE_CONTRAST_BREAK_REGEX =
-  /(?:[.;!?\n]|\b(?:but|however|although|though|except|yet|whereas)\b)/gi;
+const CLOSED_PAREN_REGEX = /\([^()]*\)/g;
 
-const NEGATION_CUE_REGEX =
-  /\b(?:no\s+longer|negative\s+for|free\s+of|ruled?\s+out|(?:don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|haven'?t|have\s+not|hasn'?t|has\s+not)\s*(?:have|had|feel|felt|experience|experienced|report|reported)?|no|not(?!\s+like\s+(?:your|my|his|her|their|one'?s|usual|normal)\b)|never|without|denies|denied|denying|neither|stopped)\b/gi;
+// Relative comparison clauses e.g. "which is not like before", "that is not normal/usual"
+const RELATIVE_COMPARISON_CLAUSE_REGEX =
+  /\b(?:which|that)\s+(?:is|was|are|were|seems?|feels?)\s+not\s+(?:like\b[^,.;!?\n]*|(?:normal|usual|typical)\b)/gi;
 
+const HARD_CLAUSE_BREAK_REGEX =
+  /(?:[.;!?\n—–)]|\b(?:but|however|although|though|except|yet|whereas|which|while|when|whenever|if|because)\b)/gi;
+
+// Comparative idioms where "not" modifies a comparison/identity standard rather than negating a symptom
+const COMPARATIVE_NOT_LOOKAHEAD =
+  "(?!\\s+(?:(?:acting|feeling|seeming|behaving)\\s+)?like\\b)(?!\\s+acting\\s+(?:normal(?:ly)?|usual(?:ly)?|right)\\b)(?!\\s+(?:your|my|his|her|their|one'?s)\\s+(?:normal|usual)\\s+self\\b)(?!\\s+(?:yourself|myself|himself|herself|themselves|oneself)\\b)";
+
+// Tier A: List-capable negators that can govern coordinated bare noun lists ("no chest pain, confusion, or difficulty waking")
+const LIST_NEGATION_CUE_REGEX = new RegExp(
+  "\\b(?:negative\\s+for|free\\s+of|ruled?\\s+out|" +
+    "(?:don'?t|do\\s+not|doesn'?t|does\\s+not|didn'?t|did\\s+not|haven'?t|have\\s+not|hasn'?t|has\\s+not|never)\\s+(?:have|had|feel|felt|experience|experienced|report|reported)\\b|" +
+    "not\\s+(?:having|experiencing|feeling|reporting)\\b|" +
+    "no(?!\\s+longer\\b)|without|denies|denied|denying|neither|nor)\\b",
+  "gi"
+);
+
+// Tier B: Local adverbial/predicate negators ("not confused", "no longer dizzy") — strictly local to current comma-free sub-clause
+const LOCAL_NEGATION_CUE_REGEX = new RegExp(
+  `\\b(?:no\\s+longer|stopped|never|(?:(?:is|are|was|were)n'?t|not)${COMPARATIVE_NOT_LOOKAHEAD})\\b`,
+  "gi"
+);
+
+// Resets negation scope when a new affirmative predicate or coordinated verb phrase starts
+// (e.g. ", or have a hard time waking up", "or feel ...", "or are ...", "and patient has ...")
 const AFFIRMATIVE_RESET_REGEX =
-  /\b(?:now\s+(?:has|have|feels?|experiencing)|still\s+(?:has|have|feels?)|also\s+(?:has|have|feels?)|reports?|reporting|complains?\s+of|complaining\s+of|presents?\s+with|presenting\s+with|developed|started\s+having|(?:i|you|he|she|they|we|patient)\s+(?:have|has|had|feel|feels|felt|am|is|are|got|get|gets|experience|experiences|experienced|experiencing))\b/i;
+  /(?:(?:,\s*|\b(?:or|and)\s+)(?:have|has|had|feel|feels|feeling|am|is|are|was|were|experience|experiences|experiencing|get|gets|getting|develop|develops|developed|start|starts|started|begin|begins|began)\b|\b(?:now\s+(?:has|have|feels?|experiencing)|still\s+(?:has|have|feels?)|also\s+(?:has|have|feels?)|reports?|reporting|complains?\s+of|complaining\s+of|presents?\s+with|presenting\s+with|developed|started\s+having|(?:i|you|he|she|they|we|patient|person|adults?|children)\s+(?:have|has|had|feel|feels|felt|am|is|are|got|get|gets|experience|experiences|experienced|experiencing))\b)/i;
 
 const POST_NEGATION_REGEX =
   /^(?:\s*(?::|-|—|–|is|are|was|were|has|have|now)?\s*(?:none|not\s+present|absent|negative|gone|all\s+gone|resolved|subsided|ruled\s+out|stopped|cleared)\b)/i;
 
 export function isNegatedInContext(fullText, matchIndex, matchLength = 0) {
-  // 1. Check post-position negation (ASL topic-comment order e.g. "Chest pain: none", "Fever is gone")
+  // 1. Post-position ASL / clinical charting negation (e.g. "Chest pain: none", "Headache: gone")
   if (matchLength > 0) {
     const rawSuffix = fullText.slice(
       matchIndex + matchLength,
@@ -42,32 +77,53 @@ export function isNegatedInContext(fullText, matchIndex, matchLength = 0) {
     }
   }
 
-  // 2. Check clause-bounded prefix & coordinated list negation
-  const windowStart = Math.max(0, matchIndex - 160);
-  const precedingWindow = fullText.slice(windowStart, matchIndex);
+  // 2. Sanitize preceding window: neutralize already-closed parentheticals `(...)` and
+  //    relative comparison clauses (`which is not like before`, `that is not normal`)
+  const windowStart = Math.max(0, matchIndex - 180);
+  let precedingWindow = fullText.slice(windowStart, matchIndex);
+  precedingWindow = precedingWindow.replace(CLOSED_PAREN_REGEX, (m) => " ".repeat(m.length));
+  precedingWindow = precedingWindow.replace(RELATIVE_COMPARISON_CLAUSE_REGEX, (m) =>
+    " ".repeat(m.length)
+  );
 
+  // 3. Slice from most recent hard clause break (`; . ! ? ) but which when if ...`)
   let clauseStartIdx = 0;
-  for (const brk of precedingWindow.matchAll(CLAUSE_CONTRAST_BREAK_REGEX)) {
+  for (const brk of precedingWindow.matchAll(HARD_CLAUSE_BREAK_REGEX)) {
     clauseStartIdx = (brk.index ?? 0) + brk[0].length;
   }
   const clausePrefix = precedingWindow.slice(clauseStartIdx);
 
-  const negMatches = [...clausePrefix.matchAll(NEGATION_CUE_REGEX)];
-  if (negMatches.length === 0) {
-    return false;
+  // 4. Evaluate Tier A (list-capable negators: `no`, `denies`, `without`, `do not have`, etc.)
+  const listNegs = [...clausePrefix.matchAll(LIST_NEGATION_CUE_REGEX)];
+  if (listNegs.length > 0) {
+    const lastListNeg = listNegs[listNegs.length - 1];
+    const betweenList = clausePrefix.slice((lastListNeg.index ?? 0) + lastListNeg[0].length);
+    if (betweenList.length <= 135 && !AFFIRMATIVE_RESET_REGEX.test(betweenList)) {
+      return true;
+    }
   }
 
-  const lastNeg = negMatches[negMatches.length - 1];
-  const between = clausePrefix.slice((lastNeg.index ?? 0) + lastNeg[0].length);
-
-  if (between.length > 125) {
-    return false;
+  // 5. Evaluate Tier B (local predicate `not` / `no longer` / `stopped`):
+  //    Strictly confined within the current comma-free sub-clause and cannot cross `,` or `\bor\b` + verb/article
+  const localNegs = [...clausePrefix.matchAll(LOCAL_NEGATION_CUE_REGEX)];
+  if (localNegs.length > 0) {
+    const lastLocalNeg = localNegs[localNegs.length - 1];
+    const betweenLocal = clausePrefix.slice((lastLocalNeg.index ?? 0) + lastLocalNeg[0].length);
+    const crossedSubClause =
+      /,|\s[-—–]\s/.test(betweenLocal) ||
+      /\b(?:or|and)\s+(?:a|an|the|when|if|have|has|had|feel|feels|feeling|are|is|am|experience|experiencing|get|getting|hard|difficult(?:y)?|trouble|problems?|unable|inability|can'?t|cannot|persistent|constant|ongoing|on-?going|chest|short(?:ness)?|bluish|blue)\b/i.test(
+        betweenLocal
+      );
+    if (
+      !crossedSubClause &&
+      betweenLocal.length <= 60 &&
+      !AFFIRMATIVE_RESET_REGEX.test(betweenLocal)
+    ) {
+      return true;
+    }
   }
-  if (AFFIRMATIVE_RESET_REGEX.test(between)) {
-    return false;
-  }
 
-  return true;
+  return false;
 }
 
 const BODY_LOCATION_PATTERNS = [
@@ -82,6 +138,9 @@ const BODY_LOCATION_PATTERNS = [
   { label: "Skin / Surface", regex: /\b(skin|rash|cut|wound|burns?|laceration|stitches)\b/gi }
 ];
 
+const NON_CLINICAL_PRESSURE_PREFIX =
+  "(?<!blood[\\s-])(?<!peer[\\s-])(?<!social[\\s-])(?<!work[\\s-])(?<!time[\\s-])(?<!academic[\\s-])(?<!financial[\\s-])(?<!family[\\s-])(?<!water[\\s-])(?<!air[\\s-])(?<!tire[\\s-])(?<!barometric[\\s-])";
+
 const SYMPTOM_AND_CLINICAL_PATTERNS = [
   // ================= P0: HIGH-ACUITY EMERGENCY RED FLAGS =================
   {
@@ -89,7 +148,7 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Respiratory Distress / Dyspnea",
     regex:
-      /\b(difficulty breathing|trouble breathing|short(?:ness)? of breath|can'?t breathe|cannot breathe|hard to breathe|struggling to breathe|gasping(?:\s+for\s+air)?)\b/gi,
+      /\b((?:difficulty|difficult|trouble|problems?|hard(?:\s+time)?)\s+breathing|breathing\s+(?:difficulty|trouble|problems?)|short(?:ness)?\s+of\s+breath|can'?t\s+breathe|cannot\s+breathe|(?:unable|hard|difficult|struggling)\s+to\s+breathe|gasping(?:\s+for\s+air)?)\b/gi,
     redFlag: true
   },
   {
@@ -97,16 +156,23 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Chest Pain / Thoracic Pressure",
     regex:
-      /\b(chest\s+(?:feels\s+|is\s+)?(?:tight|tightness|pain(?:ful)?|pressure|squeezing|hurts?|aching|burning)|(?:(?:persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing|severe|heavy)\s+)?(?:pain|pressure|tightness)(?:\s+(?:or|and)\s+(?:pain|pressure|tightness))?\s+in\s+(?:the\s+|my\s+|your\s+|his\s+|her\s+)?chest)\b/gi,
+      /\b((?:(?:persistent|on-?going|ongoing|continuing|constant|continuous|unrelenting|crushing|severe|heavy|acute)\s+)?chest\s+(?:feels\s+|is\s+)?(?:tight|tightness|pain(?:ful)?|pressure|squeezing|hurts?|hurting|aching|burning|discomfort|heavy|heaviness)(?:\s+(?:or|and)\s+(?:(?:persistent|ongoing|on-?going|constant)\s+)?(?:pain|pressure|tightness|discomfort))?|(?:(?:persistent|on-?going|ongoing|continuing|constant|continuous|unrelenting|crushing|severe|heavy|acute)\s+)?(?:pain|pressure|tightness|hurting|aching|squeezing)(?:\s+(?:or|and)\s+(?:pain|pressure|tightness))?\s+in\s+(?:the\s+|my\s+|your\s+|his\s+|her\s+|their\s+)?chest)\b/gi,
     redFlag: true
   },
   {
     id: "persistent_pressure_or_pain",
     tier: "P0",
     excludeOverlappingFrom: ["chest_pain"],
+    suppressIfPositiveIds: ["chest_pain"],
     label: "Persistent Pressure or Pain",
-    regex:
-      /\b((?:(?:persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing|severe)\s+)?(?:(?<!blood[\s-])(?<!peer[\s-])(?<!social[\s-])(?<!work[\s-])(?<!time[\s-])(?<!academic[\s-])(?<!financial[\s-])(?<!family[\s-])(?<!water[\s-])(?<!air[\s-])(?<!tire[\s-])pressure\s+(?:or|and)\s+pain|pain\s+(?:or|and)\s+pressure)|(?:severe|excruciating|unbearable|sharp|persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing)\s+pain|(?:persistent|on-?going|ongoing|constant|continuous|unrelenting|crushing)\s+(?!blood\b|peer\b|social\b|work\b|time\b|academic\b|financial\b|family\b|water\b|air\b|tire\b)(?<!blood[\s-])(?<!peer[\s-])(?<!social[\s-])(?<!work[\s-])(?<!time[\s-])pressure)\b/gi,
+    regex: new RegExp(
+      "\\b(" +
+        `(?:(?:persistent|on-?going|ongoing|continuing|constant|continuous|unrelenting|crushing|severe|heavy)\\s+)?(?:${NON_CLINICAL_PRESSURE_PREFIX}pressure\\s+(?:or|and)\\s+(?:pain|tightness)|pain\\s+(?:or|and)\\s+(?:pressure|tightness))` +
+        "|(?:severe|excruciating|unbearable|sharp|persistent|on-?going|ongoing|continuing|constant|continuous|unrelenting|crushing)\\s+pain" +
+        `|(?:persistent|on-?going|ongoing|continuing|constant|continuous|unrelenting|crushing)\\s+(?!blood\\b|peer\\b|social\\b|work\\b|time\\b|academic\\b|financial\\b|family\\b|water\\b|air\\b|tire\\b|barometric\\b)${NON_CLINICAL_PRESSURE_PREFIX}pressure(?!\\s+(?:at|from|in)\\s+(?:work|school|class|peers?|friends?|family)\\b)` +
+        ")\\b",
+      "gi"
+    ),
     redFlag: true
   },
   {
@@ -114,7 +180,7 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Altered Mental Status / Confusion",
     regex:
-      /\b(new confusion|acute confusion|confused|confusion|disoriented|disorientation|delirious|delirium|(?:difficulty|trouble|hard(?:\s+time)?)\s+thinking|can'?t\s+think\s+clearly)\b/gi,
+      /\b(new\s+confusion|acute\s+confusion|sudden\s+confusion|confused|confusion|disoriented|disorientation|delirious|delirium|(?:difficulty|difficult|trouble|hard(?:\s+time)?)\s+thinking|can'?t\s+think\s+clearly|not\s+acting\s+(?:normal(?:ly)?|like\s+(?:(?:your|my|his|her|their|one'?s)\s+(?:(?:normal|usual)\s+)?)?(?:self|yourself|myself|himself|herself|themselves|oneself))|not\s+like\s+(?:your|my|his|her|their|one'?s)\s+(?:normal|usual)\s+self)\b/gi,
     redFlag: true
   },
   {
@@ -122,7 +188,7 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Difficulty Waking / Inability to Stay Awake",
     regex:
-      /\b((?:difficulty|trouble|hard(?:\s+time)?)\s+waking(?:\s+up)?|(?:inability|unable|hard)\s+to\s+wake(?:\s+up)?|(?:can'?t|cannot|won'?t)\s+wake(?:\s+up)?|(?:difficulty|trouble|hard(?:\s+time)?|inability)\s+staying\s+awake|(?:unable|hard|inability)\s+to\s+stay\s+awake|(?:can'?t|cannot)\s+stay\s+awake|unresponsive)\b/gi,
+      /\b((?:difficulty|difficult|trouble|problems?|hard(?:\s+time)?|struggling)\s+waking(?:\s+(?:them|him|her|you|me|someone))?(?:\s+up)?|(?:inability|unable|hard|difficult|struggling)\s+to\s+wake(?:\s+(?:them|him|her|you|me|someone))?(?:\s+up)?|(?:can'?t|cannot|won'?t)\s+wake(?:\s+(?:them|him|her|you|me|someone))?(?:\s+up)?|(?:difficulty|difficult|trouble|problems?|hard(?:\s+time)?|inability|struggling)\s+staying\s+awake|(?:unable|hard|difficult|inability|struggling)\s+to\s+stay\s+awake|(?:can'?t|cannot)\s+stay\s+awake|unresponsive)\b/gi,
     redFlag: true
   },
   {
@@ -130,7 +196,7 @@ const SYMPTOM_AND_CLINICAL_PATTERNS = [
     tier: "P0",
     label: "Cyanosis (Bluish Lips or Face)",
     regex:
-      /\b((?:bluish|blue|grayish|pale or blue)\s+(?:lips?|face)(?:\s+or\s+(?:face|lips?))?|(?:lips?|face)(?:\s+or\s+(?:face|lips?))?\s+(?:look(?:s|ing)?|turn(?:ed|ing)?|are|is)\s+(?:blue|bluish|gray|grayish))\b/gi,
+      /\b(cyanosis|pale,?\s+gray(?:ish)?,?\s+or\s+blue(?:-colored)?\s+(?:skin,?\s+)?(?:lips?|face|nail\s*beds?)(?:,?\s*(?:or\s+)?(?:lips?|face|nail\s*beds?))*|(?:bluish|blue(?:-colored)?|grayish|purplish|purple|pale\s+or\s+blue)\s+(?:skin,?\s+)?(?:lips?|face|nail\s*beds?)(?:,?\s*(?:or\s+)?(?:face|lips?|nail\s*beds?))*|(?:blue|bluish|grayish|purplish|purple)\s+(?:color\s+)?(?:around|on|in)\s+(?:the\s+|your\s+|my\s+|his\s+|her\s+)?(?:lips?|mouth|face|nail\s*beds?)|(?:lips?|face|nail\s*beds?)(?:\s+or\s+(?:face|lips?|nail\s*beds?))?\s+(?:(?:(?:are|is|were|was)\s+)?(?:look(?:s|ing)?|turn(?:ed|ing)?|appear(?:s|ing)?|becoming)|are|is)\s+(?:blue|bluish|gray|grayish|purple|purplish))\b/gi,
     redFlag: true
   },
   {
@@ -318,8 +384,16 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
   const negatedFindings = [];
   const redFlags = [];
   const matchedSpansById = new Map();
+  const positiveIds = new Set();
 
   for (const item of SYMPTOM_AND_CLINICAL_PATTERNS) {
+    if (
+      Array.isArray(item.suppressIfPositiveIds) &&
+      item.suppressIfPositiveIds.some((supId) => positiveIds.has(supId))
+    ) {
+      continue;
+    }
+
     let matches = [...clean.matchAll(item.regex)];
     if (matches.length === 0) continue;
 
@@ -360,6 +434,7 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
           .trim()}")`
       );
     } else {
+      positiveIds.add(item.id);
       const phrase = positiveMatch[0];
       const formatted = `${item.label} ("${phrase}")`;
       if (item.tier === "P2") {
@@ -403,13 +478,15 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
   }
 
   const matchedLocations = [];
-  for (const loc of BODY_LOCATION_PATTERNS) {
-    const matches = [...clean.matchAll(loc.regex)];
-    const positiveLoc = matches.find(
-      (m) => !isNegatedInContext(clean, m.index ?? 0, m[0].length)
-    );
-    if (positiveLoc) {
-      matchedLocations.push(`${loc.label} ("${positiveLoc[0]}")`);
+  if (activeFindings.length > 0) {
+    for (const loc of BODY_LOCATION_PATTERNS) {
+      const matches = [...clean.matchAll(loc.regex)];
+      const positiveLoc = matches.find(
+        (m) => !isNegatedInContext(clean, m.index ?? 0, m[0].length)
+      );
+      if (positiveLoc) {
+        matchedLocations.push(`${loc.label} ("${positiveLoc[0]}")`);
+      }
     }
   }
   const bodyLocation =
@@ -420,8 +497,10 @@ export function extractStructuredTriage(transcriptText, selectedPainLevel = null
           value: "Not stated in signing — use Prompt #2 (Pain Site & Onset) below"
         };
 
-  const durationMatches = [...clean.matchAll(DURATION_REGEX)].map((m) => m[1].trim());
-  const uniqueDurations = [...new Set(durationMatches)];
+  const uniqueDurations =
+    activeFindings.length > 0
+      ? [...new Set([...clean.matchAll(DURATION_REGEX)].map((m) => m[1].trim()))]
+      : [];
   const durationOnset =
     uniqueDurations.length > 0
       ? { extracted: true, value: uniqueDurations.join("; ") }
