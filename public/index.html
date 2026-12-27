@@ -100,7 +100,7 @@
         <div class="model-picker-wrap">
           <label for="iris-model-select">IRIS 5 Model</label>
           <select id="iris-model-select" aria-label="Select Sign-Speak IRIS 5 recognition model">
-            <option value="iris.5.gaze" selected>iris.5.gaze (Recommended · Best Clinical &amp; Multi-Sentence Accuracy)</option>
+            <option value="iris.5.gaze" selected>iris.5.gaze (Recommended · Best Clinical &amp; Full-Clip Accuracy)</option>
             <option value="iris.5.glance">iris.5.glance (Balanced Triage)</option>
             <option value="iris.5.view">iris.5.view (Live Captioning)</option>
             <option value="iris.5.glimpse">iris.5.glimpse (Fastest Preview)</option>
@@ -197,7 +197,7 @@
       <div id="pane-live" class="tab-pane hidden" role="tabpanel" aria-labelledby="tab-live">
         <div class="live-controls-box">
           <p class="helper-note">
-            Mints a 60-second <code>s8k_cs_...</code> secret (default <code>iris.5.gaze</code> + <code>continuous: true</code>), locks <code>maintain-resolution</code> (<code>640×360</code>, <code>maxBitrate: 900 kbps</code>, <code>contentHint: "detail"</code>), sends <code>slr.start</code> with <code>preroll_frames: 30</code>, drains <code>1.2s</code> after clip end before <code>slr.stop</code>, and includes bounded <code>1/1</code> bandwidth auto-recovery.
+            Mints a 60-second <code>s8k_cs_...</code> secret (default <code>iris.5.gaze</code>, single-utterance full-context mode, synchronized <code>15 fps</code> for 2× per-frame handshape bits), grafts SDP <code>300/750/900 kbps</code> video hints, resets clip to <code>0.0s</code> on <code>session.admitted</code> with <code>preroll_frames: 0</code>, drains <code>1.2s</code> after end, and awaits <code>slr.transcript.done</code> (up to <code>35s</code>).
           </p>
 
           <div class="live-mode-split">
@@ -207,7 +207,7 @@
                 <span class="data-badge badge-neutral">Beta · Live Camera</span>
               </div>
               <p class="helper-note">
-                For native ASL signers with a physical webcam (<code>640×480 @ 30 fps</code>, <code>maintain-resolution</code>, auto-stops at 60s to protect quota).
+                For native ASL signers with a physical webcam (<code>640×480 @ 15 fps</code>, high bits-per-frame, auto-stops at 60s to protect quota).
               </p>
               <button type="button" id="start-webcam-btn" class="btn btn-primary">
                 Start Live Webcam (Beta)
@@ -224,12 +224,12 @@
 
               <div class="loopback-picker-group">
                 <label for="loopback-source-select" class="loopback-picker-label">
-                  Loopback Stream Source (<code>captureStream(30)</code>):
+                  Loopback Stream Source (<code>captureStream(15)</code> · <code>slr.fps: 15</code>):
                 </label>
                 <select id="loopback-source-select" aria-label="Select WebRTC loopback clip or local unseen video">
-                  <option value="sample-1" selected>Sample 1 · CDC Emergency Red Flags (28s)</option>
-                  <option value="sample-2">Sample 2 · CDC Home Isolation (18s)</option>
-                  <option value="sample-3">Sample 3 · CDC Handwashing Zero-Symptom (15s)</option>
+                  <option value="sample-1" selected>Sample 1 · CDC Emergency Red Flags (28s · ~420 frames @ 15fps)</option>
+                  <option value="sample-2">Sample 2 · CDC Home Isolation (18s · ~270 frames @ 15fps)</option>
+                  <option value="sample-3">Sample 3 · CDC Handwashing Zero-Symptom (15s · ~225 frames @ 15fps)</option>
                   <option value="local-file">Local Unseen File · Any Local MP4/WebM (≤60s)</option>
                 </select>
               </div>
@@ -244,19 +244,19 @@
                   accept="video/mp4,video/webm,video/quicktime"
                 />
                 <small class="loopback-privacy-hint">
-                  Browser-only <code>blob:</code> direct <code>video.captureStream(30)</code> (no canvas bridge; never uploaded to server).
+                  Browser-only <code>blob:</code> direct <code>video.captureStream(15)</code> (no canvas bridge; never uploaded to server).
                 </small>
               </div>
 
               <label class="loopback-continuous-toggle" for="webrtc-continuous-checkbox">
-                <input type="checkbox" id="webrtc-continuous-checkbox" checked />
+                <input type="checkbox" id="webrtc-continuous-checkbox" />
                 <span>
-                  <strong>Multi-Sentence Continuous Mode</strong> (<code>continuous: true</code> · locks every sentence across pauses, $0 extra fee)
+                  <strong>Multi-Sentence Continuous Mode</strong> (Optional · default OFF so <code>iris.5.gaze</code> decodes full-clip global context without locking early low-bitrate phrases; $0 extra fee)
                 </span>
               </label>
 
               <div id="loopback-cost-estimate" class="loopback-cost-note" aria-live="polite">
-                Est. WebRTC cost (28s): ~$0.28 (1.12 credits) on iris.5.gaze · Continuous ON · ≤60s guardrail
+                Est. WebRTC cost (28s): ~$0.28 (1.12 credits) on iris.5.gaze · 15 fps · Continuous OFF · ≤60s guardrail
               </div>
 
               <button type="button" id="start-loopback-btn" class="btn btn-outline">
@@ -269,8 +269,8 @@
           <div id="webrtc-handshake-bar" class="webrtc-handshake-bar" role="status" aria-live="polite">
             <div class="webrtc-stage-pills">
               <span id="rtc-step-token" class="rtc-pill">1. Token &amp; SDP</span>
-              <span id="rtc-step-admit" class="rtc-pill">2. Waiting / Admitted</span>
-              <span id="rtc-step-stream" class="rtc-pill">3. Live SLR Deltas</span>
+              <span id="rtc-step-admit" class="rtc-pill">2. Admit &amp; 0.0s Sync</span>
+              <span id="rtc-step-stream" class="rtc-pill">3. Live 15fps Stream</span>
               <span id="rtc-step-final" class="rtc-pill">4. Final Lock</span>
             </div>
             <div class="webrtc-status-row">
@@ -281,16 +281,16 @@
             </div>
           </div>
 
-          <!-- v1.4.8 Raw DataChannel, Encoder & Outbound RTP Network Diagnostics Log (Zero Tokens / Keys Logged) -->
+          <!-- v1.4.9 Raw DataChannel, SDP Bitrate Hints, QP & Outbound RTP Network Diagnostics Log (Zero Tokens Logged) -->
           <div id="webrtc-diag-panel" class="webrtc-diag-panel" role="region" aria-label="WebRTC DataChannel Event Diagnostics">
             <div class="webrtc-diag-header">
-              <span class="diag-label">sign-speak-events DataChannel, Codec &amp; RTP Telemetry Log (Zero Tokens Logged)</span>
+              <span class="diag-label">sign-speak-events DataChannel, SDP fmtp, QP &amp; RTP Telemetry Log (Zero Tokens Logged)</span>
               <div class="webrtc-diag-actions">
                 <button type="button" id="copy-rtc-log-btn" class="btn-link">Copy Log</button>
                 <button type="button" id="clear-rtc-log-btn" class="btn-link">Clear</button>
               </div>
             </div>
-            <pre id="webrtc-diag-log" class="webrtc-diag-log" tabindex="0">Ready — DataChannel packets, negotiated codec (VP8/H264), outbound bitrate/availBr/RTT/jitter/loss, qualityLimitationReason, and framesSent will appear here.</pre>
+            <pre id="webrtc-diag-log" class="webrtc-diag-log" tabindex="0">Ready — rtcStable flag, SDP 300/750/900kbps fmtp lines, admitted->0.0s sync, codec/QP/availBr/targetBr/br/RTT/loss, and 15fps framesSent (~420 frames/28s) will appear here.</pre>
           </div>
         </div>
       </div>
