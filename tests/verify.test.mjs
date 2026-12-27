@@ -24,10 +24,15 @@ import {
   graftVideoBitrateFmtpInSdp,
   inspectSdpVideoFmtpLines,
   stitchHighWaterTailSegments,
+  applyVideoCodecPreference,
   applyVideoSenderEncodingPolicy,
   readOutboundVideoStats,
+  summarizeSessionTransportAttribution,
   createBandwidthDegradationMonitor,
   createOutboundFramesWatchdog,
+  DEFAULT_VIDEO_CODEC_PREFERENCE,
+  CPU_SAFE_480P_MAX_BITRATE_BPS,
+  MAX_CPU_REOPEN_PROGRESS_RATIO,
   LOOPBACK_SOURCES,
   VIDEO_ENCODING_PROFILES,
   DEFAULT_WEBRTC_FPS,
@@ -1421,4 +1426,344 @@ test("v1.5.0 extracts >= 4 red flags (5 red flags + nausea GI symptom, 0 false n
   assert.ok(res.redFlags.some((r) => /Difficulty Waking \/ Inability to Stay Awake/i.test(r)));
   assert.match(res.chiefComplaint.value, /GI Symptoms/i);
   assert.equal(res.negatedFindings.length, 0);
+});
+
+// 32. v1.5.1 Error Control Transcript ("emergency infection... serious infection... difficulty breathing... not able to wake up...") Must Not Hallucinate False Red Flags, While Exp 2 Keeps 5 Red Flags
+test("v1.5.1 error control transcript (infection variant) raises zero false infection/chest/confusion red flags while Experiment 2 keeps 5 red flags", () => {
+  const errVariants = [
+    "emergency infection... serious infection... difficulty breathing... not able to wake up...",
+    "Emergency infection. Serious infection. You have difficulty breathing, and you are not able to wake up.",
+    "This is a serious emergency infection."
+  ];
+
+  const r1 = extractStructuredTriage(errVariants[0], null);
+  assert.equal(r1.redFlags.length, 1, `Expected only 1 genuine breathing red flag, got: ${JSON.stringify(r1.redFlags)}`);
+  assert.match(r1.redFlags[0], /Respiratory Distress \/ Dyspnea/i);
+  assert.ok(!r1.redFlags.some((r) => /Chest|Confusion|Stroke|Bleeding|Anaphylaxis/i.test(r)));
+
+  const r2 = extractStructuredTriage(errVariants[1], null);
+  assert.equal(r2.redFlags.length, 1);
+  assert.match(r2.redFlags[0], /Respiratory Distress \/ Dyspnea/i);
+
+  // Pure "emergency infection / serious infection" alone must raise ZERO red flags (never hallucinate sepsis/chest/confusion)
+  const rPureInfection = extractStructuredTriage(errVariants[2], null);
+  assert.equal(rPureInfection.redFlags.length, 0, "infection/emergency words alone must not hallucinate red flags");
+  assert.equal(rPureInfection.chiefComplaint.extracted, false);
+
+  // Experiment 2 control stays at 5 red flags + nausea GI symptom
+  const exp2 = extractStructuredTriage(
+    "Heart attack warning signs include difficulty breathing, pain in chest, jaw, or arm, confusion, hard to stay awake, feeling dizzy, and nausea.",
+    null
+  );
+  assert.equal(exp2.redFlags.length, 5);
+  assert.match(exp2.chiefComplaint.value, /GI Symptoms/i);
+});
+
+// 33. v1.5.1 H.264 Hardware Codec Preference (`applyVideoCodecPreference`, W3C Receiver Intersection, Fallback VP8 Preserved, `?rtcCodec=h264|vp8|auto`)
+test("v1.5.1 applyVideoCodecPreference prioritizes H264 (42e01f/42001f) ahead of VP8, intersects receiver capabilities to prevent sendonly throw, keeps VP8/RTX fallback, and honors ?rtcCodec", () => {
+  assert.equal(DEFAULT_VIDEO_CODEC_PREFERENCE, "h264");
+  assert.equal(resolveWebRtcRuntimeConfig("").codecPref, "h264");
+  assert.equal(resolveWebRtcRuntimeConfig("?rtcCodec=vp8").codecPref, "vp8");
+  assert.equal(resolveWebRtcRuntimeConfig("?rtcCodec=auto").codecPref, "auto");
+  assert.equal(resolveWebRtcRuntimeConfig("?rtcStable=0").codecPref, "auto");
+
+  const senderCodecs = [
+    { mimeType: "video/VP8", clockRate: 90000 },
+    { mimeType: "video/rtx", clockRate: 90000 },
+    { mimeType: "video/H264", clockRate: 90000, sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640034" }, // macOS sendonly high profile
+    { mimeType: "video/H264", clockRate: 90000, sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f" },
+    { mimeType: "video/H264", clockRate: 90000, sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f" },
+    { mimeType: "video/red", clockRate: 90000 },
+    { mimeType: "video/ulpfec", clockRate: 90000 }
+  ];
+  const receiverCodecs = senderCodecs.filter(
+    (c) => !(c.sdpFmtpLine && c.sdpFmtpLine.includes("640034"))
+  );
+
+  let appliedList = null;
+  const mockTransceiver = {
+    setCodecPreferences(list) {
+      if (list.some((c) => c.sdpFmtpLine && c.sdpFmtpLine.includes("640034"))) {
+        const err = new Error("InvalidModificationError: sendonly codec not in receiver capabilities");
+        err.name = "InvalidModificationError";
+        throw err;
+      }
+      appliedList = list;
+    }
+  };
+
+  const res = applyVideoCodecPreference(mockTransceiver, {
+    codecPref: "h264",
+    getSenderCapabilities: () => ({ codecs: senderCodecs }),
+    getReceiverCapabilities: () => ({ codecs: receiverCodecs })
+  });
+
+  assert.equal(res.applied, true);
+  assert.ok(appliedList && appliedList.length >= 5);
+  assert.equal(appliedList[0].mimeType, "video/H264");
+  assert.match(appliedList[0].sdpFmtpLine, /42e01f/);
+  assert.equal(appliedList[1].mimeType, "video/H264");
+  assert.match(appliedList[1].sdpFmtpLine, /42001f/);
+  assert.ok(appliedList.some((c) => c.mimeType === "video/VP8"), "VP8 fallback MUST remain in SDP offer");
+  assert.ok(appliedList.some((c) => c.mimeType === "video/rtx"), "RTX MUST remain in SDP offer");
+
+  const vp8Res = applyVideoCodecPreference(mockTransceiver, {
+    codecPref: "vp8",
+    getSenderCapabilities: () => ({ codecs: senderCodecs }),
+    getReceiverCapabilities: () => ({ codecs: receiverCodecs })
+  });
+  assert.equal(vp8Res.applied, true);
+  assert.equal(appliedList[0].mimeType, "video/VP8");
+});
+
+// 34. v1.5.1 CPU Stage-1 Instant `480x270@30fps` Latch (`cpu_480p_step_down`, `maxBitrate=680k`) & Zero `480<->640` Oscillation Guard
+test("v1.5.1 createBandwidthDegradationMonitor latches 480x270@30fps (680kbps) immediately on lim=cpu or encMs>=31ms despite 850kbps availBr and blocks 640p bounceback oscillation", async () => {
+  const steps = [];
+  const monCpu = createBandwidthDegradationMonitor({
+    enabled: true,
+    degradeMode: "adaptive",
+    sessionFps: 30,
+    sourceVideoWidth: 640,
+    onAdaptiveScaleStep: async (payload) => {
+      steps.push(payload);
+    }
+  });
+
+  // Exact v1.5.0 Round 1 pathology: availBr=850kbps (plenty of bandwidth!), lost=0, but lim=cpu, encMs=43.5ms, fps=18.5
+  const r1 = await monCpu.evaluateSnapshot({
+    foundReport: true,
+    framesEncoded: 120,
+    frameWidth: 640,
+    frameHeight: 360,
+    availableOutgoingBitrateKbps: 850,
+    measuredBitrateKbps: 610,
+    framesPerSecond: 18.5,
+    intervalEncodeMs: 43.5,
+    avgEncodeMs: 43.5,
+    qualityLimitationReason: "cpu"
+  });
+  assert.equal(r1.action, "cpu_480p_step_down");
+  assert.equal(r1.state.adaptiveStepped480p, true);
+  assert.equal(r1.state.cpuLatched480p, true);
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].profile, "cpu_safe_480p");
+  assert.equal(steps[0].maxBitrate, CPU_SAFE_480P_MAX_BITRATE_BPS);
+  assert.equal(steps[0].scaleResolutionDownBy, ADAPTIVE_480P_SCALE_DOWN);
+
+  // Even after 480x270 relieves CPU (lim=none, encMs=18ms, fps=30) with availBr=900kbps, MUST NOT bounce back to 640x360!
+  for (let i = 1; i <= 4; i += 1) {
+    const post = await monCpu.evaluateSnapshot({
+      foundReport: true,
+      framesEncoded: 120 + i * 45,
+      frameWidth: 480,
+      frameHeight: 270,
+      availableOutgoingBitrateKbps: 900,
+      measuredBitrateKbps: 665,
+      framesPerSecond: 30.0,
+      intervalEncodeMs: 18.2,
+      qualityLimitationReason: "none"
+    });
+    assert.equal(post.action, "none", "cpuLatched480p must stay locked at 480x270 with zero 640p oscillation");
+  }
+  assert.equal(steps.length, 1);
+
+  // Pure bandwidth step-down restores at most ONCE (maxAdaptiveRestores=1) to prevent 640->480->640->480->640 ping-pong
+  const bwSteps = [];
+  const monBw = createBandwidthDegradationMonitor({
+    enabled: true,
+    degradeMode: "adaptive",
+    sessionFps: 30,
+    sourceVideoWidth: 640,
+    maxAdaptiveRestores: 1,
+    onAdaptiveScaleStep: async (p) => bwSteps.push(p.targetLabel)
+  });
+  await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 45, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 310, qualityLimitationReason: "none" });
+  await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 90, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 305, qualityLimitationReason: "none" });
+  await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 135, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 720, qualityLimitationReason: "none" });
+  await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 180, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 760, qualityLimitationReason: "none" });
+  // Second dip -> steps to 480x270 again, then stays locked (no second 640p bounce)
+  await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 225, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 300, qualityLimitationReason: "none" });
+  await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 270, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 295, qualityLimitationReason: "none" });
+  await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 315, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 800, qualityLimitationReason: "none" });
+  const rNoPingPong = await monBw.evaluateSnapshot({ foundReport: true, framesEncoded: 360, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 820, qualityLimitationReason: "none" });
+  assert.equal(rNoPingPong.action, "none");
+  assert.deepEqual(bwSteps, ["480x270", "640x360", "480x270"]);
+});
+
+// 35. v1.5.1 CPU Stage-2 Early (`<35%`) Auto-Reopen (`cpu_stage2_reopen` -> `cpu_safe_480p`) vs `>=35%` / `1/1` Guardrail
+test("v1.5.1 triggers cpu_stage2_reopen (cpu_safe_480p from 0.0s, max 1/1) only when severe CPU frame drop persists after 480p step-down at <35% progress", async () => {
+  assert.equal(MAX_CPU_REOPEN_PROGRESS_RATIO, 0.35);
+
+  const reopens = [];
+  const monEarly = createBandwidthDegradationMonitor({
+    enabled: true,
+    degradeMode: "adaptive",
+    sessionFps: 30,
+    sourceVideoWidth: 640,
+    allowAutoReopen: true,
+    autoRetryCount: 0,
+    getClipProgressRatio: () => 0.22,
+    onStage2AutoReopen: async (ctx) => reopens.push(ctx)
+  });
+
+  // Poll 1: steps 640x360 -> 480x270 on CPU overload
+  const s1 = await monEarly.evaluateSnapshot({
+    foundReport: true,
+    framesEncoded: 45,
+    frameWidth: 640,
+    frameHeight: 360,
+    availableOutgoingBitrateKbps: 820,
+    framesPerSecond: 18.0,
+    intervalEncodeMs: 44.0,
+    qualityLimitationReason: "cpu"
+  });
+  assert.equal(s1.action, "cpu_480p_step_down");
+  assert.equal(reopens.length, 0);
+
+  // Polls 2 & 3 at 480x270: severe CPU starvation STILL persists (fps=17.5, encMs=46ms) while progress=22% (<35%)
+  const s2 = await monEarly.evaluateSnapshot({
+    foundReport: true,
+    framesEncoded: 72,
+    frameWidth: 480,
+    frameHeight: 270,
+    availableOutgoingBitrateKbps: 860,
+    framesPerSecond: 17.5,
+    intervalEncodeMs: 46.0,
+    qualityLimitationReason: "cpu"
+  });
+  assert.equal(s2.action, "none");
+  const s3 = await monEarly.evaluateSnapshot({
+    foundReport: true,
+    framesEncoded: 98,
+    frameWidth: 480,
+    frameHeight: 270,
+    availableOutgoingBitrateKbps: 880,
+    framesPerSecond: 17.0,
+    intervalEncodeMs: 47.5,
+    qualityLimitationReason: "cpu"
+  });
+  assert.equal(s3.action, "cpu_stage2_reopen");
+  assert.equal(reopens.length, 1);
+  assert.equal(reopens[0].reopenProfile, "cpu_safe_480p");
+  assert.equal(reopens[0].reason, "cpu_overload");
+
+  // Past 35% progress (e.g. 48%): latches cleanly WITHOUT reopening or burning mid-clip quota
+  let lateReopens = 0;
+  const monLate = createBandwidthDegradationMonitor({
+    enabled: true,
+    degradeMode: "480p",
+    initialCpuLatched: true,
+    sessionFps: 30,
+    sourceVideoWidth: 640,
+    allowAutoReopen: true,
+    autoRetryCount: 0,
+    getClipProgressRatio: () => 0.48,
+    onStage2AutoReopen: async () => { lateReopens += 1; }
+  });
+  await monLate.evaluateSnapshot({ foundReport: true, framesEncoded: 280, frameWidth: 480, frameHeight: 270, framesPerSecond: 18.0, intervalEncodeMs: 42.0, qualityLimitationReason: "cpu" });
+  const lateRes = await monLate.evaluateSnapshot({ foundReport: true, framesEncoded: 307, frameWidth: 480, frameHeight: 270, framesPerSecond: 17.5, intervalEncodeMs: 43.0, qualityLimitationReason: "cpu" });
+  assert.equal(lateReopens, 0);
+  assert.equal(lateRes.action, "cpu_stage2_latched");
+  assert.equal(lateRes.skipReason, "clip_past_35pct_cpu_threshold");
+});
+
+// 36. v1.5.1 Interval `encMs`, `powerEfficient`, Newly-Locked Final Segment Log, and `summarizeSessionTransportAttribution` Verdict
+test("v1.5.1 readOutboundVideoStats computes 1.5s intervalEncodeMs + powerEfficient and summarizeSessionTransportAttribution separates LOCAL_CPU_BOTTLENECK vs NETWORK_BWE_CONSTRAINED vs CLEAN_TRANSPORT", async () => {
+  const pc = {
+    async getStats() {
+      return new Map([
+        ["c_h264", { id: "c_h264", type: "codec", mimeType: "video/H264", clockRate: 90000, sdpFmtpLine: "profile-level-id=42e01f" }],
+        [
+          "out_v",
+          {
+            id: "out_v",
+            type: "outbound-rtp",
+            timestamp: 6_000,
+            mid: "1",
+            kind: "video",
+            codecId: "c_h264",
+            framesEncoded: 130,
+            framesSent: 130,
+            bytesSent: 320_000,
+            frameWidth: 640,
+            frameHeight: 360,
+            framesPerSecond: 19.0,
+            totalEncodeTime: 2.35, // prev was 1.00 at framesEncoded=100 -> dEnc=30, dTime=1.35s -> 45.0ms interval!
+            qualityLimitationReason: "cpu",
+            qualityLimitationDurations: { none: 3.8, bandwidth: 0.0, cpu: 1.7, other: 0.0 },
+            encoderImplementation: "libvpx",
+            powerEfficient: false
+          }
+        ]
+      ]);
+    }
+  };
+  const snap = await readOutboundVideoStats(pc, {
+    timestampMs: 4_500,
+    bytesSent: 200_000,
+    framesSent: 100,
+    framesEncoded: 100,
+    qpSum: 2000,
+    totalEncodeTime: 1.0,
+    cpuLimDurationSec: 0.5
+  });
+  assert.equal(snap.intervalEncodeMs, 45.0);
+  assert.equal(snap.avgEncodeMs, 45.0);
+  assert.equal(snap.cpuLimDeltaSec, 1.2);
+  assert.equal(snap.powerEfficient, false);
+  assert.match(snap.perReportSummary, /pwrEff=false/);
+
+  // Verdict 1: v1.5.0 Round 1 -> LOCAL_CPU_BOTTLENECK
+  const vCpu = summarizeSessionTransportAttribution({
+    finalSnap: {
+      framesSent: 696,
+      codecShortName: "VP8",
+      encoderImplementation: "libvpx",
+      powerEfficient: false,
+      availableOutgoingBitrateKbps: 900,
+      qualityLimitationReason: "none",
+      qualityLimitationDurations: { cpu: 4.6, bandwidth: 0.0 }
+    },
+    expectedDurationSec: 28,
+    sessionFps: 30,
+    peakEncMs: 52.0,
+    minMeasuredFps: 17.5
+  });
+  assert.equal(vCpu.verdict, "LOCAL_CPU_BOTTLENECK");
+
+  // Verdict 2: Uplink BWE drop -> NETWORK_BWE_CONSTRAINED
+  const vBw = summarizeSessionTransportAttribution({
+    finalSnap: {
+      framesSent: 790,
+      codecShortName: "H264",
+      encoderImplementation: "ExternalEncoder",
+      powerEfficient: true,
+      availableOutgoingBitrateKbps: 290,
+      qualityLimitationReason: "bandwidth",
+      qualityLimitationDurations: { cpu: 0.0, bandwidth: 6.2 }
+    },
+    expectedDurationSec: 28,
+    sessionFps: 30,
+    peakEncMs: 5.2,
+    minMeasuredFps: 28.5
+  });
+  assert.equal(vBw.verdict, "NETWORK_BWE_CONSTRAINED");
+
+  // Verdict 3: Healthy H264 hardware stream -> CLEAN_TRANSPORT (any recognition error is server-side model variance)
+  const vClean = summarizeSessionTransportAttribution({
+    finalSnap: {
+      framesSent: 822,
+      codecShortName: "H264",
+      encoderImplementation: "ExternalEncoder",
+      powerEfficient: true,
+      availableOutgoingBitrateKbps: 900,
+      qualityLimitationReason: "none",
+      qualityLimitationDurations: { cpu: 0.0, bandwidth: 0.1 }
+    },
+    expectedDurationSec: 28,
+    sessionFps: 30,
+    peakEncMs: 4.8,
+    minMeasuredFps: 29.4
+  });
+  assert.equal(vClean.verdict, "CLEAN_TRANSPORT");
 });
