@@ -28,6 +28,10 @@ import {
   readOutboundVideoStats,
   createBandwidthDegradationMonitor,
   createOutboundFramesWatchdog,
+  orderVideoCodecsByPreference,
+  applyVideoCodecPreference,
+  DEFAULT_PREFERRED_VIDEO_CODEC,
+  CPU_OVERLOAD_ENCODE_MS_THRESHOLD,
   LOOPBACK_SOURCES,
   VIDEO_ENCODING_PROFILES,
   DEFAULT_WEBRTC_FPS,
@@ -1421,4 +1425,142 @@ test("v1.5.0 extracts >= 4 red flags (5 red flags + nausea GI symptom, 0 false n
   assert.ok(res.redFlags.some((r) => /Difficulty Waking \/ Inability to Stay Awake/i.test(r)));
   assert.match(res.chiefComplaint.value, /GI Symptoms/i);
   assert.equal(res.negatedFindings.length, 0);
+});
+
+// 32. NEW v1.5.1 Test: Hardware H.264 Codec Priority (`orderVideoCodecsByPreference` + `applyVideoCodecPreference` + `?rtcCodec`)
+test("v1.5.1 prioritizes H.264 Constrained Baseline packetization-mode=1 ahead of VP8 while preserving VP8/rtx/red/ulpfec fallback and honoring ?rtcCodec=vp8|auto", async () => {
+  assert.equal(DEFAULT_PREFERRED_VIDEO_CODEC, "h264");
+  assert.equal(resolveWebRtcRuntimeConfig("").preferredCodec, "h264");
+  assert.equal(resolveWebRtcRuntimeConfig("?rtcStable=0").preferredCodec, "auto");
+  assert.equal(resolveWebRtcRuntimeConfig("?rtcCodec=vp8").preferredCodec, "vp8");
+  assert.equal(resolveWebRtcRuntimeConfig("?rtcCodec=auto").preferredCodec, "auto");
+
+  const mockCaps = {
+    codecs: [
+      { mimeType: "video/VP8", clockRate: 90000 },
+      { mimeType: "video/rtx", clockRate: 90000, sdpFmtpLine: "apt=96" },
+      { mimeType: "video/VP9", clockRate: 90000 },
+      { mimeType: "video/H264", clockRate: 90000, sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f" },
+      { mimeType: "video/H264", clockRate: 90000, sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f" },
+      { mimeType: "video/H264", clockRate: 90000, sdpFmtpLine: "level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f" },
+      { mimeType: "video/red", clockRate: 90000 },
+      { mimeType: "video/ulpfec", clockRate: 90000 }
+    ]
+  };
+
+  const orderedH264 = orderVideoCodecsByPreference(mockCaps.codecs, "h264");
+  assert.equal(orderedH264.length, mockCaps.codecs.length, "Must preserve every codec including rtx/red/ulpfec");
+  assert.equal(orderedH264[0].mimeType, "video/H264");
+  assert.match(orderedH264[0].sdpFmtpLine, /packetization-mode=1.*profile-level-id=42e01f/);
+  assert.equal(orderedH264[1].mimeType, "video/H264");
+  assert.equal(orderedH264[2].mimeType, "video/H264");
+  assert.equal(orderedH264[3].mimeType, "video/VP8", "VP8 must remain right behind H.264 for single-roundtrip fallback");
+  assert.ok(orderedH264.some((c) => c.mimeType === "video/rtx"));
+  assert.ok(orderedH264.some((c) => c.mimeType === "video/ulpfec"));
+
+  const orderedVp8 = orderVideoCodecsByPreference(mockCaps.codecs, "vp8");
+  assert.equal(orderedVp8[0].mimeType, "video/VP8");
+  assert.equal(orderedVp8[1].mimeType, "video/H264");
+
+  let appliedList = null;
+  const senders = [];
+  const transceivers = [];
+  const mockPc = {
+    addTransceiver(kind) {
+      const tr = { mid: String(transceivers.length), direction: "sendrecv", sender: { track: null }, receiver: { track: { kind } } };
+      transceivers.push(tr);
+      return tr;
+    },
+    addTrack(track) {
+      const sender = {
+        track,
+        _p: { encodings: [{ active: true }] },
+        getParameters() { return JSON.parse(JSON.stringify(this._p)); },
+        async setParameters(n) { this._p = JSON.parse(JSON.stringify(n)); }
+      };
+      senders.push(sender);
+      const tr = {
+        mid: String(transceivers.length),
+        direction: "sendrecv",
+        sender,
+        receiver: { track: { kind: track.kind } },
+        setCodecPreferences(list) {
+          appliedList = list;
+        }
+      };
+      transceivers.push(tr);
+      return sender;
+    },
+    getSenders: () => senders,
+    getTransceivers: () => transceivers
+  };
+
+  const track = { id: "v_h264", kind: "video", readyState: "live", muted: false, enabled: true };
+  const res = await configurePeerMediaTransceivers(
+    mockPc,
+    { getAudioTracks: () => [], getVideoTracks: () => [track] },
+    () => {},
+    { getCapabilitiesFn: () => mockCaps }
+  );
+  assert.equal(res.codecPolicy.applied, true);
+  assert.equal(appliedList[0].mimeType, "video/H264");
+  assert.deepEqual(res.codecPolicy.primaryOrder, ["H264", "VP8", "VP9"]);
+});
+
+// 33. NEW v1.5.1 Test: Live Reproduction of v1.5.0 Final-Check CPU Overload (`availBr=900kbps`, `lim=cpu`, `encMs=45ms`, `fps=18.5`) -> Immediate 480x270 Relief (-44% Macroblocks)
+test("v1.5.1 createBandwidthDegradationMonitor steps immediately to 480x270 on Poll 1 of lim=cpu (even when availBr=900kbps) and requires 3 cool polls before restoring 640x360", async () => {
+  assert.equal(CPU_OVERLOAD_ENCODE_MS_THRESHOLD, 29);
+  const steps = [];
+  let reopens = 0;
+  const mon = createBandwidthDegradationMonitor({
+    enabled: true,
+    degradeMode: "adaptive",
+    sessionFps: 30,
+    sourceVideoWidth: 640,
+    allowAutoReopen: true,
+    onAdaptiveScaleStep: async (s) => steps.push(s),
+    onStage2AutoReopen: async () => { reopens += 1; }
+  });
+
+  // Poll 1: Network is great (availBr=900kbps), but software VP8 hits lim=cpu, encMs=45ms, fps drops to 18.5
+  const r1 = await mon.evaluateSnapshot({
+    foundReport: true,
+    framesEncoded: 90,
+    frameWidth: 640,
+    frameHeight: 360,
+    qualityLimitationReason: "cpu",
+    avgEncodeMs: 45,
+    availableOutgoingBitrateKbps: 900,
+    measuredBitrateKbps: 740,
+    framesPerSecond: 18.5,
+    avgQp: 22
+  });
+  assert.equal(r1.action, "cpu_overload_480p_relief");
+  assert.equal(steps.length, 1);
+  assert.equal(steps[0].scaleResolutionDownBy, ADAPTIVE_480P_SCALE_DOWN);
+  assert.equal(steps[0].cause, "cpu_encode_overload");
+  assert.equal(reopens, 0, "CPU relief must not burn 1/1 session reopen quota");
+
+  // Polls 2 & 3 at 480x270: encMs drops to 18ms, fps recovers to 29.8 -> stays stable at 480p until 3rd consecutive cool poll
+  const coolSnap = {
+    foundReport: true,
+    framesEncoded: 180,
+    frameWidth: 480,
+    frameHeight: 270,
+    qualityLimitationReason: "none",
+    avgEncodeMs: 18,
+    availableOutgoingBitrateKbps: 900,
+    measuredBitrateKbps: 680,
+    framesPerSecond: 29.8,
+    avgQp: 16
+  };
+  const r2 = await mon.evaluateSnapshot(coolSnap);
+  const r3 = await mon.evaluateSnapshot({ ...coolSnap, framesEncoded: 225 });
+  assert.equal(r2.action, "none");
+  assert.equal(r3.action, "none");
+
+  const r4 = await mon.evaluateSnapshot({ ...coolSnap, framesEncoded: 270 });
+  assert.equal(r4.action, "adaptive_640p_restored");
+  assert.equal(steps.length, 2);
+  assert.equal(steps[1].scaleResolutionDownBy, 1.0);
 });
