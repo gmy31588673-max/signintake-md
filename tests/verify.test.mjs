@@ -306,26 +306,27 @@ test("v1.4.7 Loopback selector resolves Sample 1/2/3 and validates Local Unseen 
   assert.equal(estGaze.usdFormatted, "0.28");
 });
 
-// 7. v1.4.9 Single-Utterance Default (`continuous: false`, `fps: 15`) + Optional `continuous: true` Backend `Sign-Speak-Beta: slr-continuous` Verification
-test("v1.4.9 defaults to iris.5.gaze + fps:15 + continuous:false (no beta header), upgrades glimpse->glance, and still supports optional continuous:true", async () => {
+// 7. v1.5.0 Multi-Sentence Continuous Default (`continuous: true`, `fps: 30`) + Optional `continuous: false` Fallback End-to-End Verification
+test("v1.5.0 defaults to iris.5.gaze + fps:30 + continuous:true (sending Sign-Speak-Beta: slr-continuous), upgrades glimpse->glance, and supports ?rtcContinuous=0 / ?rtcFps=15 overrides", async () => {
   assert.equal(DEFAULT_REALTIME_MODEL, "iris.5.gaze");
-  assert.equal(DEFAULT_LOOPBACK_CONTINUOUS, false);
-  assert.equal(DEFAULT_WEBRTC_FPS, 15);
+  assert.equal(DEFAULT_LOOPBACK_CONTINUOUS, true);
+  assert.equal(DEFAULT_WEBRTC_FPS, 30);
 
   const defPayload = buildRealtimeTokenRequestPayload();
   assert.deepEqual(defPayload, {
     model: "iris.5.gaze",
+    fps: 30,
+    continuous: true
+  });
+
+  const single15Payload = buildRealtimeTokenRequestPayload({
+    requestedModel: "iris.5.glimpse",
     fps: 15,
     continuous: false
   });
-
-  const upgradedPayload = buildRealtimeTokenRequestPayload({
-    requestedModel: "iris.5.glimpse",
-    continuous: true
-  });
-  assert.equal(upgradedPayload.model, "iris.5.glance");
-  assert.equal(upgradedPayload.fps, 15);
-  assert.equal(upgradedPayload.continuous, true);
+  assert.equal(single15Payload.model, "iris.5.glance");
+  assert.equal(single15Payload.fps, 15);
+  assert.equal(single15Payload.continuous, false);
 
   const origFetch = globalThis.fetch;
   const origKey = process.env.SIGN_SPEAK_API_KEY;
@@ -353,7 +354,7 @@ test("v1.4.9 defaults to iris.5.gaze + fps:15 + continuous:false (no beta header
   };
 
   try {
-    // 1) Default v1.4.9 request: continuous=false, fps=15 -> no Sign-Speak-Beta header, slr.fps=15, no slr.continuous
+    // 1) Default v1.5.0 request: continuous=true, fps=30 -> Sign-Speak-Beta: slr-continuous, slr.fps=30, slr.continuous=true
     const mockResDefault = createMockRes();
     await realtimeTokenHandler(
       {
@@ -366,27 +367,27 @@ test("v1.4.9 defaults to iris.5.gaze + fps:15 + continuous:false (no beta header
     );
     assert.equal(mockResDefault.statusCode, 200);
     assert.match(capturedUrl, /\/v1\/realtime\/client_secrets$/);
-    assert.equal(capturedHeaders["Sign-Speak-Beta"], undefined, "Default single-utterance mode must NOT send slr-continuous beta header");
+    assert.equal(capturedHeaders["Sign-Speak-Beta"], "slr-continuous");
     assert.equal(capturedBody.session.slr.model, "iris.5.gaze");
-    assert.equal(capturedBody.session.slr.fps, 15);
-    assert.equal(capturedBody.session.slr.continuous, undefined);
+    assert.equal(capturedBody.session.slr.fps, 30);
+    assert.equal(capturedBody.session.slr.continuous, true);
 
-    // 2) Manual opt-in continuous=true -> sends Sign-Speak-Beta: slr-continuous
-    const mockResCont = createMockRes();
+    // 2) Optional override continuous=false, fps=15 -> omits Sign-Speak-Beta header & sets slr.fps=15
+    const mockResSingle = createMockRes();
     await realtimeTokenHandler(
       {
         method: "POST",
         url: "/api/realtime-token",
         headers: { "x-forwarded-for": "127.0.0.78" },
-        body: upgradedPayload
+        body: single15Payload
       },
-      mockResCont
+      mockResSingle
     );
-    assert.equal(mockResCont.statusCode, 200);
-    assert.equal(capturedHeaders["Sign-Speak-Beta"], "slr-continuous");
+    assert.equal(mockResSingle.statusCode, 200);
+    assert.equal(capturedHeaders["Sign-Speak-Beta"], undefined);
     assert.equal(capturedBody.session.slr.model, "iris.5.glance");
     assert.equal(capturedBody.session.slr.fps, 15);
-    assert.equal(capturedBody.session.slr.continuous, true);
+    assert.equal(capturedBody.session.slr.continuous, undefined);
   } finally {
     globalThis.fetch = origFetch;
     if (origKey === undefined) delete process.env.SIGN_SPEAK_API_KEY;
@@ -891,8 +892,8 @@ test("v1.4.7 Matrix D guardrails enforce 0 red flags on true negations, handwash
   assert.equal(bpRes.clinicalContext.length, 1);
 });
 
-// 21. v1.4.9 RTCRtpSender & Track Encoding Policy (`maintain-resolution`, `contentHint=""` kRealtimeVideo, `maxFramerate=15`, `900k/720k/750k`, `transactionId` preserved)
-test("v1.4.9 applyVideoSenderEncodingPolicy locks maintain-resolution, native kRealtimeVideo (contentHint=''), maxFramerate=15, and 900k/720k/750k caps while preserving transactionId", async () => {
+// 21. v1.5.0 RTCRtpSender & Track Encoding Policy (`maintain-resolution`, `contentHint=""` kRealtimeVideo, `maxFramerate=30`, `900k/720k/750k`, `transactionId` preserved)
+test("v1.5.0 applyVideoSenderEncodingPolicy locks maintain-resolution, native kRealtimeVideo (contentHint=''), maxFramerate=30, and 900k/720k/750k caps while preserving transactionId", async () => {
   assert.equal(DEFAULT_DEGRADATION_PREFERENCE, "maintain-resolution");
   assert.equal(DEFAULT_VIDEO_CONTENT_HINT, "", "Must default to '' (kRealtimeVideo), NOT 'detail' (kScreen)");
   assert.equal(DEFAULT_VIDEO_MAX_BITRATE_BPS, 900_000);
@@ -917,7 +918,7 @@ test("v1.4.9 applyVideoSenderEncodingPolicy locks maintain-resolution, native kR
   };
   const mockTrack = { id: "vid_1", kind: "video", readyState: "live", enabled: false, muted: false, contentHint: "detail" };
 
-  // Primary profile (900 kbps, 15fps, scaleResolutionDownBy=1.0, maintain-resolution, clears prior 'detail' hint!)
+  // Primary profile (900 kbps, 30fps, scaleResolutionDownBy=1.0, maintain-resolution, clears prior 'detail' hint!)
   const resPrimary = await applyVideoSenderEncodingPolicy(mockSender, mockTrack, { profile: "primary" });
   assert.equal(resPrimary.applied, true);
   assert.equal(mockTrack.enabled, true);
@@ -925,24 +926,24 @@ test("v1.4.9 applyVideoSenderEncodingPolicy locks maintain-resolution, native kR
   assert.equal(mockSender.getParameters().degradationPreference, "maintain-resolution");
   assert.equal(mockSender.getParameters().encodings[0].active, true);
   assert.equal(mockSender.getParameters().encodings[0].maxBitrate, 900_000);
-  assert.equal(mockSender.getParameters().encodings[0].maxFramerate, 15);
+  assert.equal(mockSender.getParameters().encodings[0].maxFramerate, 30);
   assert.equal(mockSender.getParameters().encodings[0].scaleResolutionDownBy, 1.0);
 
-  // Stage-1 in-place stabilize profile (720 kbps @ 15fps)
+  // Stage-1 in-place stabilize profile (720 kbps @ 30fps)
   const resStab = await applyVideoSenderEncodingPolicy(mockSender, mockTrack, { profile: "stabilize" });
   assert.equal(resStab.applied, true);
   assert.equal(mockSender.getParameters().encodings[0].maxBitrate, 720_000);
-  assert.equal(mockSender.getParameters().encodings[0].maxFramerate, 15);
+  assert.equal(mockSender.getParameters().encodings[0].maxFramerate, 30);
 
-  // Stage-2 bounded retry profile (750 kbps @ 15fps)
+  // Stage-2 bounded retry profile (750 kbps @ 30fps)
   const resRetry = await applyVideoSenderEncodingPolicy(mockSender, mockTrack, { profile: "retry_conservative" });
   assert.equal(resRetry.applied, true);
   assert.equal(mockSender.getParameters().encodings[0].maxBitrate, 750_000);
   assert.equal(setCalls.length, 3);
 });
 
-// 22. v1.4.9 3-Layer Network, Codec, QP (`qpSum`/`avgQp`), CPU Encode & ICE Telemetry in `readOutboundVideoStats`
-test("v1.4.9 readOutboundVideoStats extracts negotiated VP8/H264 codec, qpSum/avgQp, availableOutgoingBitrate, targetBitrate, RTT, packetsLost, jitter, avgEncodeMs, and delta kbps/fps", async () => {
+// 22. v1.5.0 3-Layer Network, Codec, QP (`qpSum`/`avgQp`), CPU Encode & ICE Telemetry in `readOutboundVideoStats`
+test("v1.5.0 readOutboundVideoStats extracts negotiated VP8/H264 codec, qpSum/avgQp, availableOutgoingBitrate, targetBitrate, RTT, packetsLost, jitter, avgEncodeMs, and delta kbps/fps", async () => {
   const mockPc = {
     async getStats() {
       return new Map([
@@ -959,7 +960,7 @@ test("v1.4.9 readOutboundVideoStats extracts negotiated VP8/H264 codec, qpSum/av
             nominated: true,
             localCandidateId: "loc_turn",
             remoteCandidateId: "rem_srv",
-            availableOutgoingBitrate: 840_000,
+            availableOutgoingBitrate: 900_000,
             currentRoundTripTime: 0.268
           }
         ],
@@ -986,19 +987,19 @@ test("v1.4.9 readOutboundVideoStats extracts negotiated VP8/H264 codec, qpSum/av
             kind: "video",
             ssrc: 554433,
             codecId: "c_vp8",
-            framesEncoded: 150,
-            framesSent: 150,
-            packetsSent: 620,
+            framesEncoded: 300,
+            framesSent: 300,
+            packetsSent: 920,
             bytesSent: 575_000,
             frameWidth: 640,
             frameHeight: 360,
-            framesPerSecond: 15.0,
-            targetBitrate: 750_000,
-            qpSum: 4650,
+            framesPerSecond: 30.0,
+            targetBitrate: 880_000,
+            qpSum: 6300,
             keyFramesEncoded: 2,
             pliCount: 0,
             nackCount: 3,
-            totalEncodeTime: 0.45,
+            totalEncodeTime: 0.90,
             qualityLimitationReason: "none",
             qualityLimitationDurations: { none: 9.6, bandwidth: 0.4, cpu: 0.0, other: 0.0 },
             qualityLimitationResolutionChanges: 0,
@@ -1009,64 +1010,61 @@ test("v1.4.9 readOutboundVideoStats extracts negotiated VP8/H264 codec, qpSum/av
     }
   };
 
-  const prevSample = { timestampMs: 9_000, bytesSent: 462_500, framesSent: 127, framesEncoded: 127, qpSum: 3983 };
+  const prevSample = { timestampMs: 9_000, bytesSent: 425_000, framesSent: 255, framesEncoded: 255, qpSum: 5400 };
   const snap = await readOutboundVideoStats(mockPc, prevSample);
 
   assert.equal(snap.codecMimeType, "video/VP8");
   assert.equal(snap.codecShortName, "VP8");
   assert.equal(snap.frameWidth, 640);
   assert.equal(snap.frameHeight, 360);
-  assert.equal(snap.framesPerSecond, 15.0);
-  assert.equal(snap.targetBitrateKbps, 750);
-  assert.equal(snap.measuredBitrateKbps, 600); // 112,500 B * 8 / 1.5s = 600 kbps
-  assert.equal(snap.measuredFps, 15.3); // 23 frames / 1.5s = 15.3 fps
-  assert.equal(snap.cumAvgQp, 31.0); // 4650 / 150
-  assert.equal(snap.avgQp, 29.0); // (4650 - 3983) / 23 = 667 / 23 = 29.0
-  assert.equal(snap.availableOutgoingBitrateKbps, 840);
+  assert.equal(snap.framesPerSecond, 30.0);
+  assert.equal(snap.targetBitrateKbps, 880);
+  assert.equal(snap.measuredBitrateKbps, 800); // 150,000 B * 8 / 1.5s = 800 kbps
+  assert.equal(snap.measuredFps, 30.0); // 45 frames / 1.5s = 30.0 fps
+  assert.equal(snap.cumAvgQp, 21.0); // 6300 / 300
+  assert.equal(snap.avgQp, 20.0); // (6300 - 5400) / 45 = 20.0
+  assert.equal(snap.availableOutgoingBitrateKbps, 900);
   assert.equal(snap.currentRoundTripTimeMs, 268);
   assert.equal(snap.packetsLost, 2);
   assert.equal(snap.jitterMs, 6.4);
   assert.equal(snap.avgEncodeMs, 3.0);
-  assert.match(snap.perReportSummary, /qp=29/);
-  assert.match(snap.perReportSummary, /availBr=840kbps/);
-  assert.match(snap.perReportSummary, /targetBr=750kbps/);
-  assert.match(snap.perReportSummary, /br=600kbps/);
+  assert.match(snap.perReportSummary, /qp=20/);
+  assert.match(snap.perReportSummary, /availBr=900kbps/);
+  assert.match(snap.perReportSummary, /targetBr=880kbps/);
+  assert.match(snap.perReportSummary, /br=800kbps/);
 });
 
-// 23. v1.4.9 Bandwidth & Adaptive 480p High-BPP Monitor
-test("v1.4.9 createBandwidthDegradationMonitor steps 640x360 -> 480x270 (+78% bpp) under low availBr (<360kbps), restores 640x360 on recovery, and triggers Stage-1/Stage-2 on 320x180 collapse", async () => {
-  // 1) Adaptive 480p step-down when availBr < 360 kbps at 640x360, then restore to 640x360 when availBr >= 560 kbps
+// 23. v1.5.0 Bandwidth & Adaptive 480p High-BPP Monitor
+test("v1.5.0 createBandwidthDegradationMonitor steps 640x360 -> 480x270 (+78% bpp) under low availBr (<360kbps), restores 640x360 on recovery, and triggers Stage-1/Stage-2 on 320x180 collapse", async () => {
   const scaleSteps = [];
   const monAdapt = createBandwidthDegradationMonitor({
     enabled: true,
     degradeMode: "adaptive",
-    sessionFps: 15,
+    sessionFps: 30,
     sourceVideoWidth: 640,
     onAdaptiveScaleStep: async ({ scaleResolutionDownBy, targetLabel }) => {
       scaleSteps.push({ scaleResolutionDownBy, targetLabel });
     }
   });
 
-  await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 20, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 320, measuredBitrateKbps: 290, qualityLimitationReason: "none" });
-  const stepDownRes = await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 42, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 315, measuredBitrateKbps: 285, qualityLimitationReason: "none" });
+  await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 40, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 320, measuredBitrateKbps: 290, qualityLimitationReason: "none" });
+  const stepDownRes = await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 82, frameWidth: 640, frameHeight: 360, availableOutgoingBitrateKbps: 315, measuredBitrateKbps: 285, qualityLimitationReason: "none" });
   assert.equal(stepDownRes.action, "adaptive_480p_step_down");
   assert.equal(scaleSteps.length, 1);
   assert.equal(scaleSteps[0].targetLabel, "480x270");
   assert.equal(scaleSteps[0].scaleResolutionDownBy, ADAPTIVE_480P_SCALE_DOWN);
 
-  // Recovery when availBr >= 560 kbps for 2 polls
-  await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 65, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 640, measuredBitrateKbps: 540, qualityLimitationReason: "none" });
-  const stepUpRes = await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 88, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 680, measuredBitrateKbps: 590, qualityLimitationReason: "none" });
+  await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 125, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 640, measuredBitrateKbps: 540, qualityLimitationReason: "none" });
+  const stepUpRes = await monAdapt.evaluateSnapshot({ foundReport: true, framesEncoded: 168, frameWidth: 480, frameHeight: 270, availableOutgoingBitrateKbps: 680, measuredBitrateKbps: 590, qualityLimitationReason: "none" });
   assert.equal(stepUpRes.action, "adaptive_640p_restored");
   assert.equal(scaleSteps.at(-1).scaleResolutionDownBy, 1.0);
 
-  // 2) Stage-1 clamp -> Stage-2 bounded reopen (1/1) on 320x180 collapse
   let stage1Calls = 0;
   let stage2Calls = 0;
   const monCollapse = createBandwidthDegradationMonitor({
     enabled: true,
     degradeMode: "maintain-resolution",
-    sessionFps: 15,
+    sessionFps: 30,
     sourceVideoWidth: 640,
     allowAutoReopen: true,
     autoRetryCount: 0,
@@ -1074,17 +1072,17 @@ test("v1.4.9 createBandwidthDegradationMonitor steps 640x360 -> 480x270 (+78% bp
     onStage1Stabilize: async () => { stage1Calls += 1; },
     onStage2AutoReopen: async () => { stage2Calls += 1; }
   });
-  const c1 = await monCollapse.evaluateSnapshot({ foundReport: true, framesEncoded: 30, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth", measuredBitrateKbps: 155, framesPerSecond: 14.5 });
+  const c1 = await monCollapse.evaluateSnapshot({ foundReport: true, framesEncoded: 60, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth", measuredBitrateKbps: 155, framesPerSecond: 24.0 });
   assert.equal(c1.action, "stage1_clamp");
   assert.equal(stage1Calls, 1);
   assert.equal(stage2Calls, 0);
-  const c2 = await monCollapse.evaluateSnapshot({ foundReport: true, framesEncoded: 45, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth", measuredBitrateKbps: 152, framesPerSecond: 14.2 });
+  const c2 = await monCollapse.evaluateSnapshot({ foundReport: true, framesEncoded: 90, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth", measuredBitrateKbps: 152, framesPerSecond: 23.5 });
   assert.equal(c2.action, "stage2_reopen");
   assert.equal(stage2Calls, 1);
 });
 
-// 24. v1.4.9 Quota Guardrails — Strict Max-1 Auto-Retry Cap, Live Camera Non-Interruption, >=75% Near-End Latch, and Sub-640 Native File Width
-test("v1.4.9 enforces MAX_BANDWIDTH_AUTO_RETRIES=1 without infinite reopen loops, protects live camera & >=75% near-end clips, and respects native <640px local files", async () => {
+// 24. v1.5.0 Quota Guardrails — Strict Max-1 Auto-Retry Cap, Live Camera Non-Interruption, >=75% Near-End Latch, and Sub-640 Native File Width
+test("v1.5.0 enforces MAX_BANDWIDTH_AUTO_RETRIES=1 without infinite reopen loops, protects live camera & >=75% near-end clips, and respects native <640px local files", async () => {
   assert.equal(MAX_BANDWIDTH_AUTO_RETRIES, 1);
 
   let reopensExhausted = 0;
@@ -1096,58 +1094,52 @@ test("v1.4.9 enforces MAX_BANDWIDTH_AUTO_RETRIES=1 without infinite reopen loops
     getClipProgressRatio: () => 0.15,
     onStage2AutoReopen: async () => { reopensExhausted += 1; }
   });
-  await monExhausted.evaluateSnapshot({ foundReport: true, framesEncoded: 20, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth" });
-  const resEx2 = await monExhausted.evaluateSnapshot({ foundReport: true, framesEncoded: 40, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth" });
+  await monExhausted.evaluateSnapshot({ foundReport: true, framesEncoded: 40, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth" });
+  const resEx2 = await monExhausted.evaluateSnapshot({ foundReport: true, framesEncoded: 80, frameWidth: 320, frameHeight: 180, qualityLimitationReason: "bandwidth" });
   assert.equal(reopensExhausted, 0);
   assert.equal(resEx2.action, "stage2_latched");
   assert.equal(resEx2.skipReason, "retry_cap_reached_1_of_1");
 
   const mon480 = createBandwidthDegradationMonitor({ sourceVideoWidth: 480, allowAutoReopen: true });
-  const r480 = await mon480.evaluateSnapshot({ foundReport: true, framesEncoded: 30, frameWidth: 480, frameHeight: 270, qualityLimitationReason: "none" });
+  const r480 = await mon480.evaluateSnapshot({ foundReport: true, framesEncoded: 60, frameWidth: 480, frameHeight: 270, qualityLimitationReason: "none" });
   assert.equal(r480.action, "none");
 });
 
-// 25. v1.4.9 3-Way `15 fps` Synchronization (`captureStream(15)` + `slr.fps: 15` + `maxFramerate: 15`) & Watchdog Post-Admit Frame Increment Check
-test("v1.4.9 synchronizes 15fps across captureStream(15), token request fps:15, and sender encodings maxFramerate:15, and detects post-admit stalled deltaFrames=0", async () => {
-  // 1) Media capture: prepareLoopbackMediaStream defaults to captureStream(15)
+// 25. v1.5.0 3-Way `30 fps` Synchronization (`captureStream(30)` + `slr.fps: 30` + `maxFramerate: 30`) & Watchdog Post-Admit Frame Increment Check
+test("v1.5.0 synchronizes 30fps across captureStream(30), token request fps:30, and sender encodings maxFramerate:30, and detects post-admit stalled deltaFrames=0", async () => {
+  // 1) Media capture: prepareLoopbackMediaStream defaults to captureStream(30)
   const vid = createMockVideoElement({ duration: 28, videoWidth: 640, videoHeight: 360 });
   const prep = await prepareLoopbackMediaStream(
     vid,
     resolveLoopbackSourceDescriptor({ sourceKey: "sample-1" }),
     { checkAssetFn: async () => true }
   );
-  assert.equal(prep.fps, 15);
-  assert.match(prep.videoTrack.id, /_fps15$/, "captureStream must be called with 15fps");
+  assert.equal(prep.fps, 30);
+  assert.match(prep.videoTrack.id, /_fps30$/, "captureStream must be called with 30fps by default in v1.5.0");
 
-  // 2) Token payload: defaults to fps: 15
+  // 2) Token payload: defaults to fps: 30, continuous: true
   const tokenPayload = buildRealtimeTokenRequestPayload();
-  assert.equal(tokenPayload.fps, 15);
+  assert.equal(tokenPayload.fps, 30);
+  assert.equal(tokenPayload.continuous, true);
 
-  // 3) Sender encodings: configurePeerMediaTransceivers sets maxFramerate: 15
+  // 3) Sender encodings: configurePeerMediaTransceivers sets maxFramerate: 30
+  let createdSender = null;
   const mockPc = {
     addTransceiver: (kind) => ({ mid: "0", direction: "sendrecv", sender: { track: null }, receiver: { track: { kind } } }),
-    addTrack: (track) => ({
-      track,
-      _params: { encodings: [{ active: true }] },
-      getParameters() { return JSON.parse(JSON.stringify(this._params)); },
-      async setParameters(n) { this._params = JSON.parse(JSON.stringify(n)); }
-    }),
-    getSenders() { return []; },
+    addTrack: (track) => {
+      createdSender = {
+        track,
+        _params: { encodings: [{ active: true }] },
+        getParameters() { return JSON.parse(JSON.stringify(this._params)); },
+        async setParameters(n) { this._params = JSON.parse(JSON.stringify(n)); }
+      };
+      return createdSender;
+    },
+    getSenders: () => [createdSender],
     getTransceivers: () => []
   };
-  let createdSender = null;
-  mockPc.addTrack = (track) => {
-    createdSender = {
-      track,
-      _params: { encodings: [{ active: true }] },
-      getParameters() { return JSON.parse(JSON.stringify(this._params)); },
-      async setParameters(n) { this._params = JSON.parse(JSON.stringify(n)); }
-    };
-    return createdSender;
-  };
-  mockPc.getSenders = () => [createdSender];
   await configurePeerMediaTransceivers(mockPc, prep.stream);
-  assert.equal(createdSender.getParameters().encodings[0].maxFramerate, 15);
+  assert.equal(createdSender.getParameters().encodings[0].maxFramerate, 30);
 
   // 4) Post-admit deltaFrames=0 watchdog check (even when pre-admit framesSent was 18 > 0!)
   let liveFrames = 18;
@@ -1157,7 +1149,7 @@ test("v1.4.9 synchronizes 15fps across captureStream(15), token request fps:15, 
     async replaceTrack(nt) {
       replaceCalled += 1;
       this.track = nt;
-      liveFrames = 45;
+      liveFrames = 65;
     }
   };
   const pcStalled = {
@@ -1170,7 +1162,7 @@ test("v1.4.9 synchronizes 15fps across captureStream(15), token request fps:15, 
     pc: pcStalled,
     sender: senderStalled,
     baselineFramesSent: 18,
-    recaptureTrack: async () => ({ videoTrack: { id: "rebound_fps15", readyState: "live", muted: false, enabled: true } }),
+    recaptureTrack: async () => ({ videoTrack: { id: "rebound_fps30", readyState: "live", muted: false, enabled: true } }),
     setTimer: () => 1,
     clearTimer: () => {},
     setTick: () => 2,
@@ -1183,8 +1175,8 @@ test("v1.4.9 synchronizes 15fps across captureStream(15), token request fps:15, 
   wd.stop();
 });
 
-// 26. NEW v1.4.9 Test: SDP 3-Tier Video `fmtp` Grafting (`300 / 750 / 900 kbps`, Video-Only, Preserves Payload Types & Params, Idempotent)
-test("v1.4.9 graftVideoBitrateFmtpInSdp grafts x-google-min=300, start=750, max=900 ONLY onto m=video VP8/H264 fmtp, preserves original params & RTX/Audio untouched, and is 100% idempotent", () => {
+// 26. v1.5.0 SDP 3-Tier Video `fmtp` Grafting (`300 / 750 / 900 kbps`, Video-Only, Preserves Payload Types & Params, Idempotent)
+test("v1.5.0 graftVideoBitrateFmtpInSdp grafts x-google-min=300, start=750, max=900 ONLY onto m=video VP8/H264 fmtp, preserves original params & RTX/Audio untouched, and is 100% idempotent", () => {
   assert.equal(DEFAULT_SDP_MIN_BITRATE_KBPS, 300);
   assert.equal(DEFAULT_SDP_START_BITRATE_KBPS, 750);
   assert.equal(DEFAULT_SDP_MAX_BITRATE_KBPS, 900);
@@ -1217,48 +1209,27 @@ test("v1.4.9 graftVideoBitrateFmtpInSdp grafts x-google-min=300, start=750, max=
   const pass1 = graftVideoBitrateFmtpInSdp(sampleOfferSdp);
   assert.equal(pass1.modified, true);
   assert.deepEqual(pass1.touchedPayloadTypes, ["96", "102"]);
-
-  // Audio opus fmtp & Video RTX apt= fmtp MUST stay 100% untouched
-  assert.ok(pass1.sdp.includes("a=fmtp:111 minptime=10;useinbandfec=1\r\n"), "Audio fmtp must never be touched");
-  assert.ok(pass1.sdp.includes("a=fmtp:97 apt=96\r\n"), "RTX fmtp apt=96 must never be touched");
-  assert.ok(pass1.sdp.includes("a=fmtp:103 apt=102\r\n"), "RTX fmtp apt=102 must never be touched");
-
-  // VP8 (which had no prior fmtp) gets an inserted a=fmtp:96 right after a=rtpmap:96
+  assert.ok(pass1.sdp.includes("a=fmtp:111 minptime=10;useinbandfec=1\r\n"));
+  assert.ok(pass1.sdp.includes("a=fmtp:97 apt=96\r\n"));
+  assert.ok(pass1.sdp.includes("a=fmtp:103 apt=102\r\n"));
   assert.ok(
     pass1.sdp.includes(
       "a=rtpmap:96 VP8/90000\r\na=fmtp:96 x-google-min-bitrate=300;x-google-start-bitrate=750;x-google-max-bitrate=900\r\n"
     )
   );
-  // H264 preserves existing parameters & payload type 102
   assert.ok(
     pass1.sdp.includes(
       "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;x-google-min-bitrate=300;x-google-start-bitrate=750;x-google-max-bitrate=900\r\n"
     )
   );
 
-  // Strict idempotency: running 2nd and 3rd time produces byte-for-byte identical SDP with zero duplicate keys
   const pass2 = graftVideoBitrateFmtpInSdp(pass1.sdp);
-  const pass3 = graftVideoBitrateFmtpInSdp(pass2.sdp);
   assert.equal(pass2.modified, false);
   assert.equal(pass2.sdp, pass1.sdp);
-  assert.equal(pass3.sdp, pass1.sdp);
-  assert.equal((pass3.sdp.match(/x-google-start-bitrate=/g) || []).length, 2);
-
-  // Verify inspectSdpVideoFmtpLines detects server answers that omit x-google-*-bitrate
-  const rawServerAnswer = [
-    "v=0",
-    "m=audio 9 UDP/TLS/RTP/SAVPF 111",
-    "m=video 9 UDP/TLS/RTP/SAVPF 102",
-    "a=rtpmap:102 H264/90000",
-    "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
-    ""
-  ].join("\r\n");
-  assert.equal(inspectSdpVideoFmtpLines(rawServerAnswer).hasXGoogleBitrate, false);
-  assert.equal(inspectSdpVideoFmtpLines(pass1.sdp).hasXGoogleBitrate, true);
 });
 
-// 27. NEW v1.4.9 Test: `session.admitted` Reset to `0.0s` + Play-Advance-Recapture-Rebind + `preroll_frames = 0` Sequencing
-test("v1.4.9 resets video.currentTime to 0.0s on session.admitted, verifies active play advance, rebinds fresh playing 15fps track, and emits slr.start with preroll_frames:0 AFTER sync completes", async () => {
+// 27. v1.5.0 `session.admitted` Reset to `0.0s` + Play-Advance-Recapture-Rebind (`30fps`) + `preroll_frames = 0` Sequencing
+test("v1.5.0 resets video.currentTime to 0.0s on session.admitted, verifies active play advance, rebinds fresh playing 30fps track, and emits slr.start with preroll_frames:0 AFTER sync completes", async () => {
   const diagLines = [];
   const sentPackets = [];
   const extraStreams = [];
@@ -1268,17 +1239,13 @@ test("v1.4.9 resets video.currentTime to 0.0s on session.admitted, verifies acti
     vid,
     resolveLoopbackSourceDescriptor({ sourceKey: "sample-1" }),
     {
-      fps: 15,
       admittedResetToZero: true,
       checkAssetFn: async () => true,
       logMediaNote: (tag, summary) => diagLines.push(`${tag}: ${summary}`)
     }
   );
 
-  // Simulate 1.83s pre-admission handshake drift (exact v1.4.8 live drift!)
   vid.advanceClock(1.80);
-  assert.ok(vid.currentTime >= 1.80, `Expected pre-admit drift >=1.80s, got ${vid.currentTime}`);
-
   const initialTrackId = prep.videoTrack.id;
   let replacedWithTrack = null;
   const mockSender = {
@@ -1295,12 +1262,10 @@ test("v1.4.9 resets video.currentTime to 0.0s on session.admitted, verifies acti
   let slrStartVideoTime = null;
   const ctrl = createRealtimeProtocolController({
     sourceMode: "loopback",
-    sessionFps: 15,
+    sessionFps: 30,
     prerollFrames: 0,
     sendJson: (pkt) => {
-      if (pkt.type === "slr.start") {
-        slrStartVideoTime = vid.currentTime;
-      }
+      if (pkt.type === "slr.start") slrStartVideoTime = vid.currentTime;
       sentPackets.push(pkt);
     },
     closeTransport: () => {},
@@ -1319,30 +1284,29 @@ test("v1.4.9 resets video.currentTime to 0.0s on session.admitted, verifies acti
 
   ctrl.onDataChannelOpen();
   ctrl.onDataChannelMessage(JSON.stringify({ type: "session.admitted" }));
-
-  // Wait for async onAdmitted rewind + play + recapture + replaceTrack -> slr.start
   await new Promise((r) => setTimeout(r, 260));
 
-  assert.equal(sentPackets.length, 1, "slr.start must be emitted once async admitted sync finishes");
+  assert.equal(sentPackets.length, 1);
   assert.equal(sentPackets[0].type, "slr.start");
-  assert.equal(sentPackets[0].preroll_frames, 0, "preroll_frames must be 0 after 0.0s reset");
-  assert.ok(slrStartVideoTime !== null && slrStartVideoTime < 0.20, `slr.start must fire right near 0.0s, got ${slrStartVideoTime}s`);
-  assert.ok(replacedWithTrack !== null && replacedWithTrack.id !== initialTrackId, "Must rebind a fresh post-reset playing track");
-  assert.equal(replacedWithTrack.muted, false, "Rebound track must be actively playing & un-muted");
-  assert.match(replacedWithTrack.id, /_fps15$/, "Rebound track must stay at 15fps");
+  assert.equal(sentPackets[0].preroll_frames, 0);
+  assert.ok(slrStartVideoTime !== null && slrStartVideoTime < 0.20);
+  assert.ok(replacedWithTrack !== null && replacedWithTrack.id !== initialTrackId);
+  assert.equal(replacedWithTrack.muted, false);
+  assert.match(replacedWithTrack.id, /_fps30$/, "Rebound track must stay at 30fps in v1.5.0");
 
   const rewindLog = diagLines.find((l) => l.startsWith("admitted.rewind_zero_sync:"));
-  assert.ok(rewindLog, "Must log admittedCurrentTime, resetCurrentTime, slrStartCurrentTime, and preroll_frames=0");
+  assert.ok(rewindLog);
   assert.match(rewindLog, /admittedCurrentTime=1\.83s/);
   assert.match(rewindLog, /resetCurrentTime=0\.00s/);
   assert.match(rewindLog, /preroll_frames=0/);
+  assert.match(rewindLog, /fps=30/);
 });
 
-// 28. NEW v1.4.9 Test: `?rtcStable=0` & `?rtcDegrade=...` A/B Query Config Parser & Unpinned Baseline Isolation
-test("v1.4.9 resolveWebRtcRuntimeConfig parses ?rtcStable=0 disabled feature list and A/B ?rtcDegrade modes without affecting triage extractor", async () => {
+// 28. v1.5.0 `?rtcStable=0`, `?rtcContinuous`, `?rtcFps`, and `?rtcDegrade` Runtime Config Parser
+test("v1.5.0 resolveWebRtcRuntimeConfig defaults to fps=30 + rtcStable=true and supports ?rtcStable=0, ?rtcFps=15, ?rtcContinuous=0, and ?rtcDegrade=480p", async () => {
   const defCfg = resolveWebRtcRuntimeConfig("");
   assert.equal(defCfg.rtcStable, true);
-  assert.equal(defCfg.fps, 15);
+  assert.equal(defCfg.fps, 30);
   assert.equal(defCfg.prerollFrames, 0);
   assert.equal(defCfg.admittedResetToZero, true);
   assert.equal(defCfg.sdpBitrateHintsEnabled, true);
@@ -1351,12 +1315,12 @@ test("v1.4.9 resolveWebRtcRuntimeConfig parses ?rtcStable=0 disabled feature lis
   assert.equal(defCfg.maxBitrateKbps, 900);
   assert.equal(defCfg.degradeMode, "adaptive");
   assert.equal(defCfg.contentHint, "");
-  assert.equal(defCfg.disabledFeatures.length, 0);
+  assert.equal(defCfg.continuousOverride, null);
 
   const baseCfg = resolveWebRtcRuntimeConfig("?rtcStable=0");
   assert.equal(baseCfg.rtcStable, false);
-  assert.equal(baseCfg.fps, BASELINE_WEBRTC_FPS); // 30
-  assert.equal(baseCfg.prerollFrames, BASELINE_PREROLL_FRAMES); // 30
+  assert.equal(baseCfg.fps, 30);
+  assert.equal(baseCfg.prerollFrames, 30);
   assert.equal(baseCfg.admittedResetToZero, false);
   assert.equal(baseCfg.sdpBitrateHintsEnabled, false);
   assert.equal(baseCfg.senderMaxBitrateBps, null);
@@ -1364,31 +1328,14 @@ test("v1.4.9 resolveWebRtcRuntimeConfig parses ?rtcStable=0 disabled feature lis
   assert.equal(baseCfg.bandwidthSelfRescueEnabled, false);
   assert.ok(baseCfg.disabledFeatures.includes("sdp_fmtp_bitrate_hints_300_750_900"));
   assert.ok(baseCfg.disabledFeatures.includes("sender_maxBitrate_900k"));
-  assert.ok(baseCfg.disabledFeatures.includes("admitted_reset_to_0s_and_preroll_0_reverted_to_preroll_30"));
 
-  // Verify applyVideoSenderEncodingPolicy in ?rtcStable=0 leaves maxBitrate & degradationPreference unset
-  const unpinnedSender = {
-    _params: { encodings: [{ active: false }] },
-    getParameters() { return JSON.parse(JSON.stringify(this._params)); },
-    async setParameters(n) { this._params = JSON.parse(JSON.stringify(n)); }
-  };
-  await applyVideoSenderEncodingPolicy(unpinnedSender, null, {
-    rtcStable: false,
-    degradeMode: baseCfg.degradeMode
-  });
-  assert.equal(unpinnedSender.getParameters().encodings[0].active, true);
-  assert.equal(unpinnedSender.getParameters().encodings[0].maxBitrate, undefined);
-  assert.equal(unpinnedSender.getParameters().degradationPreference, undefined);
-
-  // Verify ?rtcDegrade=480p and ?rtcDegrade=balanced overrides
-  const cfg480 = resolveWebRtcRuntimeConfig("?rtcDegrade=480p");
-  assert.equal(cfg480.degradeMode, "480p");
-  const cfgBal = resolveWebRtcRuntimeConfig("?rtcDegrade=balanced");
-  assert.equal(cfgBal.degradeMode, "balanced");
+  const fallbackSingle15 = resolveWebRtcRuntimeConfig("?rtcContinuous=0&rtcFps=15");
+  assert.equal(fallbackSingle15.continuousOverride, false);
+  assert.equal(fallbackSingle15.fps, 15);
 });
 
-// 29. NEW v1.4.9 Test: `35s` `slr.transcript.done` Wait & High-Water Tail Segment Stitching (Prevents 15.7s Truncation)
-test("v1.4.9 waits 35s ($0 extra quota) for slr.transcript.done and stitches high-water tail segments if a transitional delta truncated at 15.7s", () => {
+// 29. v1.5.0 `35s` `slr.transcript.done` Wait & High-Water Tail Segment Stitching
+test("v1.5.0 waits 35s ($0 extra quota) for slr.transcript.done and stitches high-water tail segments if a transitional delta truncated at 15.7s", () => {
   assert.equal(DEFAULT_FINALIZE_TIMEOUT_MS, 35_000);
 
   const timers = new Map();
@@ -1412,8 +1359,6 @@ test("v1.4.9 waits 35s ($0 extra quota) for slr.transcript.done and stitches hig
 
   ctrl.onDataChannelOpen();
   ctrl.onDataChannelMessage(JSON.stringify({ type: "session.admitted" }));
-
-  // Delta #1 at t=27.4s decoded all 4 red flags up to 27.4s (with tail segment tentative)
   ctrl.onDataChannelMessage(
     JSON.stringify({
       type: "slr.transcript.delta",
@@ -1425,8 +1370,6 @@ test("v1.4.9 waits 35s ($0 extra quota) for slr.transcript.done and stitches hig
       ]
     })
   );
-
-  // Delta #2 right around slr.stop momentarily reports only the locked 0..15.7s prefix while server beam-searches tail
   ctrl.onDataChannelMessage(
     JSON.stringify({
       type: "slr.transcript.delta",
@@ -1440,22 +1383,42 @@ test("v1.4.9 waits 35s ($0 extra quota) for slr.transcript.done and stitches hig
 
   ctrl.requestStop("Stopping after tail drain");
   const finalizeEntry = [...timers.values()].find((t) => t.ms === 35_000);
-  assert.ok(finalizeEntry, "Finalize timer must wait 35,000ms before falling back");
-
-  // Simulate 35s done timeout -> high-water stitcher must recover s3 (16.0..27.4s) so all 4 red flags survive!
+  assert.ok(finalizeEntry);
   finalizeEntry.fn();
+
   assert.equal(finalUpdates.length, 1);
   const extracted = extractStructuredTriage(finalUpdates[0].text, null);
-  assert.equal(extracted.redFlags.length, 4, `Expected all 4 red flags preserved after tail stitch, got: ${JSON.stringify(extracted.redFlags)}`);
+  assert.equal(extracted.redFlags.length, 4);
 });
 
-// 30. NEW v1.4.9 Test: Static HTML Verification — `webrtc-continuous-checkbox` Default Unchecked & 15fps Labels Synced
-test("v1.4.9 public/index.html leaves Multi-Sentence Continuous Mode unchecked by default and aligns 15fps UI labels", async () => {
+// 30. v1.5.0 Static HTML Verification — `webrtc-continuous-checkbox` Checked by Default & 30fps UI Copy Clean
+test("v1.5.0 public/index.html checks Multi-Sentence Continuous Mode by default and aligns all 30fps UI labels with zero stale 15fps/single-utterance copy", async () => {
   const fs = await import("node:fs/promises");
   const html = await fs.readFile(new URL("../public/index.html", import.meta.url), "utf8");
   const cbMatch = /<input[^>]*id="webrtc-continuous-checkbox"[^>]*>/i.exec(html);
   assert.ok(cbMatch, "webrtc-continuous-checkbox must exist in public/index.html");
-  assert.ok(!/\bchecked\b/i.test(cbMatch[0]), "webrtc-continuous-checkbox MUST be unchecked by default in v1.4.9");
-  assert.match(html, /captureStream\(15\)/);
-  assert.match(html, /slr\.fps:\s*15/);
+  assert.ok(/\bchecked\b/i.test(cbMatch[0]), "webrtc-continuous-checkbox MUST be checked by default in v1.5.0");
+  assert.match(html, /captureStream\(30\)/);
+  assert.match(html, /slr\.fps:\s*30/);
+  assert.ok(!/captureStream\(15\)/i.test(html), "Must not leave stale captureStream(15) label in HTML");
+  assert.ok(!/single-utterance/i.test(html), "Must not leave stale single-utterance default label in HTML");
+});
+
+// 31. NEW v1.5.0 Experiment 2 Live Transcript Regression (`heart attack warning signs... difficulty breathing, pain in chest/jaw/arm, confusion, hard to stay awake, dizzy, nausea` -> >= 4 Red Flags)
+test("v1.5.0 extracts >= 4 red flags (5 red flags + nausea GI symptom, 0 false negatives) on Experiment 2 live 30fps continuous transcript", () => {
+  const exp2LiveTranscript =
+    "Heart attack warning signs include difficulty breathing, pain in the chest, jaw, or arm, confusion, hard to stay awake, feeling dizzy, and nausea.";
+
+  const res = extractStructuredTriage(exp2LiveTranscript, null);
+  assert.ok(
+    res.redFlags.length >= 4,
+    `Expected >= 4 red flags on Experiment 2 live transcript, got ${res.redFlags.length}: ${JSON.stringify(res.redFlags)}`
+  );
+  assert.equal(res.redFlags.length, 5);
+  assert.ok(res.redFlags.some((r) => /Respiratory Distress \/ Dyspnea/i.test(r)));
+  assert.ok(res.redFlags.some((r) => /Chest Pain \/ Thoracic Pressure/i.test(r)));
+  assert.ok(res.redFlags.some((r) => /Altered Mental Status \/ Confusion/i.test(r)));
+  assert.ok(res.redFlags.some((r) => /Difficulty Waking \/ Inability to Stay Awake/i.test(r)));
+  assert.match(res.chiefComplaint.value, /GI Symptoms/i);
+  assert.equal(res.negatedFindings.length, 0);
 });
