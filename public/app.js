@@ -1,4 +1,4 @@
-// SignIntake MD — Main Frontend Controller (v1.4.7 Multi-Sentence Continuous Mode, 1.2s Tail Drain & Preroll Fix)
+// SignIntake MD — Main Frontend Controller (v1.4.8 Stable 640px Video Profile + Resolution Health Disclosure; v1.4.7 Continuous Mode)
 //
 // Root-cause fixes verified against official Sign-Speak WebRTC docs (https://docs.sign-speak.com/guides/realtime §2)
 // and line-by-line diff against v1.4:
@@ -2030,6 +2030,213 @@ export async function configurePeerMediaTransceivers(
   };
 }
 
+// ---------------------------------------------------------------------------------------------
+// v1.4.8 Stable 640px Video Profile (anti 320x180 bandwidth-ramp degradation)
+// ---------------------------------------------------------------------------------------------
+// Root cause of v1.4.7 "320x180 + garbled transcript": Chrome starts every new PeerConnection at
+// ~300 kbps estimated bandwidth. With the default `balanced` / maintain-framerate degradation, the
+// encoder's initial frame-dropper + quality scaler start a 640x360 signer clip at 320x180 and only
+// ramp up when BWE grows. A 28s clip can finish before the ramp completes, and whether it does is
+// network-luck — which explains "same clip, sometimes 4 red flags, sometimes 1".
+// Fix (all three are sender-side, no server change):
+//   1. Remote-answer fmtp hints `x-google-start/min/max-bitrate` so BWE starts high enough for 640px.
+//   2. `sender.setParameters()` -> maxBitrate / maxFramerate / scaleResolutionDownBy=1 /
+//      degradationPreference="maintain-resolution" (+ track.contentHint="detail" fallback).
+//   3. Per-poll resolution tracker so every run reports how long it really stayed at full width.
+// A/B switch for diagnosis: append `?rtcStable=0` to the URL to disable 1 + 2.
+export const STABLE_VIDEO_PROFILE = Object.freeze({
+  startKbps: 1200,
+  minKbps: 600,
+  maxKbps: 2500,
+  maxFramerate: 30,
+  degradationPreference: "maintain-resolution",
+  contentHint: "detail"
+});
+
+const BITRATE_HINT_CODECS = /^(VP8|VP9|H264|AV1)$/i;
+
+export function isStableVideoProfileEnabled(search = null) {
+  try {
+    const qs =
+      search ?? (typeof location !== "undefined" && location ? String(location.search || "") : "");
+    return !/[?&]rtcStable=0\b/.test(qs);
+  } catch {
+    return true;
+  }
+}
+
+// Adds `x-google-start-bitrate / min / max` fmtp params to every primary video codec payload type
+// (VP8/VP9/H264/AV1; never rtx/red/ulpfec) of the m=video section. Pure string transform.
+// Also reports any server-imposed `b=AS` / `b=TIAS` cap on the video section (logged, never removed).
+export function applyVideoBitrateHintsToSdp(sdpText, profile = STABLE_VIDEO_PROFILE) {
+  const raw = String(sdpText || "");
+  const result = { sdp: raw, modified: false, payloadTypes: [], bandwidthLines: [] };
+  if (!raw) return result;
+
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const lines = raw.split(/\r?\n/);
+  const hint = `x-google-start-bitrate=${profile.startKbps};x-google-min-bitrate=${profile.minKbps};x-google-max-bitrate=${profile.maxKbps}`;
+
+  // Locate m=video section bounds
+  let vStart = -1;
+  let vEnd = lines.length;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith("m=")) {
+      if (vStart >= 0) {
+        vEnd = i;
+        break;
+      }
+      if (lines[i].startsWith("m=video")) vStart = i;
+    }
+  }
+  if (vStart < 0) return result;
+  if (/^m=video\s+0\s/.test(lines[vStart])) return result; // rejected section
+
+  const pts = [];
+  for (let i = vStart + 1; i < vEnd; i++) {
+    const m = lines[i].match(/^a=rtpmap:(\d+)\s+([A-Za-z0-9-]+)\//);
+    if (m && BITRATE_HINT_CODECS.test(m[2])) pts.push({ pt: m[1], codec: m[2] });
+    if (/^b=(AS|TIAS):/i.test(lines[i])) result.bandwidthLines.push(lines[i]);
+  }
+  if (pts.length === 0) return result;
+
+  const out = lines.slice(0, vStart + 1);
+  const section = lines.slice(vStart + 1, vEnd);
+  for (const line of section) {
+    const fm = line.match(/^a=fmtp:(\d+)\s+(.*)$/);
+    if (fm && pts.some((p) => p.pt === fm[1])) {
+      if (/x-google-(start|min|max)-bitrate/.test(fm[2])) {
+        out.push(line);
+      } else {
+        out.push(`a=fmtp:${fm[1]} ${fm[2]};${hint}`);
+        result.modified = true;
+      }
+      continue;
+    }
+    out.push(line);
+    const rm = line.match(/^a=rtpmap:(\d+)\s/);
+    if (rm && pts.some((p) => p.pt === rm[1]) && !section.some((l) => l.startsWith(`a=fmtp:${rm[1]} `))) {
+      out.push(`a=fmtp:${rm[1]} ${hint}`);
+      result.modified = true;
+    }
+  }
+  out.push(...lines.slice(vEnd));
+
+  result.payloadTypes = pts.map((p) => `${p.pt}/${p.codec}`);
+  result.sdp = out.join(eol);
+  return result;
+}
+
+// Pins the video RTCRtpSender to full source resolution. Call AFTER setRemoteDescription so
+// `getParameters()` returns negotiated encodings in every Chromium version. Never throws.
+export async function applyStableVideoSenderParameters(sender, profile = STABLE_VIDEO_PROFILE) {
+  const notes = [];
+  const track = sender?.track || null;
+  if (track && profile.contentHint) {
+    try {
+      track.contentHint = profile.contentHint;
+      notes.push(`contentHint=${track.contentHint || profile.contentHint}`);
+    } catch {}
+  }
+  if (!sender || typeof sender.getParameters !== "function" || typeof sender.setParameters !== "function") {
+    notes.push("setParameters=unavailable");
+    return { ok: false, summary: notes.join(" ") };
+  }
+
+  const build = (withDegradation) => {
+    const params = sender.getParameters() || {};
+    if (!Array.isArray(params.encodings) || params.encodings.length === 0) {
+      params.encodings = [{}];
+    }
+    params.encodings.forEach((enc) => {
+      enc.active = true;
+      enc.maxBitrate = profile.maxKbps * 1000;
+      enc.maxFramerate = profile.maxFramerate;
+      enc.scaleResolutionDownBy = 1;
+    });
+    if (withDegradation && profile.degradationPreference) {
+      params.degradationPreference = profile.degradationPreference;
+    } else {
+      delete params.degradationPreference;
+    }
+    return params;
+  };
+
+  try {
+    await sender.setParameters(build(true));
+    notes.push(
+      `maxBitrate=${profile.maxKbps}k maxFps=${profile.maxFramerate} scaleDown=1 degradation=${profile.degradationPreference}`
+    );
+    return { ok: true, summary: notes.join(" ") };
+  } catch (errWithDeg) {
+    try {
+      await sender.setParameters(build(false));
+      notes.push(
+        `maxBitrate=${profile.maxKbps}k maxFps=${profile.maxFramerate} scaleDown=1 degradation=unsupported(${
+          errWithDeg?.name || "err"
+        })`
+      );
+      return { ok: true, summary: notes.join(" ") };
+    } catch (err) {
+      notes.push(`setParameters_failed=${err?.message || "unknown"}`);
+      return { ok: false, summary: notes.join(" ") };
+    }
+  }
+}
+
+// Records every outbound video stats poll and summarizes how much of the session ran at the
+// source width. `degraded=true` when >20% of active polls were below `minOkWidth`.
+export function createResolutionHealthTracker({ minOkWidth = 480, degradedShare = 0.2 } = {}) {
+  const samples = [];
+  return {
+    record(snap) {
+      if (!snap || !snap.frameWidth) return;
+      samples.push({
+        w: Number(snap.frameWidth) || 0,
+        h: Number(snap.frameHeight) || 0,
+        lim: snap.qualityLimitationReason || "none"
+      });
+    },
+    summarize() {
+      if (samples.length === 0) {
+        return { polls: 0, degraded: false, lowShare: 0, minWidth: null, histogram: {}, limits: {}, summary: "no video resolution samples" };
+      }
+      const histogram = {};
+      const limits = {};
+      let low = 0;
+      let minWidth = Infinity;
+      for (const s of samples) {
+        const key = `${s.w}x${s.h}`;
+        histogram[key] = (histogram[key] || 0) + 1;
+        if (s.lim && s.lim !== "none") limits[s.lim] = (limits[s.lim] || 0) + 1;
+        if (s.w < minOkWidth) low += 1;
+        if (s.w < minWidth) minWidth = s.w;
+      }
+      const lowShare = low / samples.length;
+      const histStr = Object.entries(histogram)
+        .sort((a, b) => b[1] - a[1])
+        .map(([k, n]) => `${k}:${Math.round((n / samples.length) * 100)}%`)
+        .join(" ");
+      const limStr = Object.keys(limits).length
+        ? Object.entries(limits)
+            .map(([k, n]) => `${k}×${n}`)
+            .join(" ")
+        : "none";
+      return {
+        polls: samples.length,
+        degraded: lowShare > degradedShare,
+        lowShare,
+        minWidth,
+        histogram,
+        limits,
+        summary: `polls=${samples.length} res[${histStr}] lowRes(<${minOkWidth}px)=${Math.round(
+          lowShare * 100
+        )}% qualityLimitation[${limStr}]`
+      };
+    }
+  };
+}
+
 // Backwards-compatible synchronous wrapper for simple unit checks
 export function attachVideoTrackAndVerifySender(pc, mediaStream, logNote = () => {}) {
   if (!pc || typeof pc.addTrack !== "function") {
@@ -2264,6 +2471,7 @@ export function createOutboundFramesWatchdog({
   onLog = () => {},
   onZeroFramesWarning = () => {},
   onRecovered = () => {},
+  onSnapshot = () => {},
   watchdogDelayMs = 3_000,
   postReplaceCheckMs = 2_500,
   pollIntervalMs = 1_500,
@@ -2323,6 +2531,9 @@ export function createOutboundFramesWatchdog({
       const snap = await readOutboundVideoStats(pc);
       if (stopped || !isActive()) return snap;
       lastFramesSent = snap.framesSent;
+      try {
+        onSnapshot(snap);
+      } catch {}
       logPipelineAndStats("rtp.outbound", snap);
 
       if (replaceAttempted && !recoveredAfterReplace && snap.framesSent > 0) {
@@ -2841,7 +3052,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
 
   clearUiDiagLog();
   appendUiDiagLine(
-    `[+0.00s] SYS · session.init · v1.4.7 mode=${controllerMode} sdp=audio_first_video_sendonly capture=play_then_captureStream_30${
+    `[+0.00s] SYS · session.init · v1.4.8 mode=${controllerMode} sdp=audio_first_video_sendonly capture=play_then_captureStream_30${
       isLoopback ? ` (${disclaimerText})` : " (Live Webcam Beta)"
     }`
   );
@@ -2989,6 +3200,24 @@ async function startRealtimeWebRtcSession(mode = "camera") {
     const dc = pc.createDataChannel("sign-speak-events");
     state.webrtcDc = dc;
 
+    const stableProfileOn = isStableVideoProfileEnabled();
+    const resTracker = createResolutionHealthTracker();
+    if (stableProfileOn) {
+      // Set before addTrack so the very first encoder config already prefers resolution over fps.
+      mediaStream.getVideoTracks().forEach((t) => {
+        try {
+          t.contentHint = STABLE_VIDEO_PROFILE.contentHint;
+        } catch {}
+      });
+    }
+    appendUiDiagLine(
+      `[+0.27s] SYS · video.profile · ${
+        stableProfileOn
+          ? `stable640 ON (start=${STABLE_VIDEO_PROFILE.startKbps}k min=${STABLE_VIDEO_PROFILE.minKbps}k max=${STABLE_VIDEO_PROFILE.maxKbps}k ${STABLE_VIDEO_PROFILE.degradationPreference})`
+          : "stable640 OFF (?rtcStable=0 browser defaults — A/B baseline)"
+      }`
+    );
+
     const { sender: videoSender, videoTransceiver } = await configurePeerMediaTransceivers(
       pc,
       mediaStream,
@@ -3076,6 +3305,7 @@ async function startRealtimeWebRtcSession(mode = "camera") {
           onExtraStream: (extraStream) => {
             state.webrtcExtraStreams.push(extraStream);
           },
+          onSnapshot: (snap) => resTracker.record(snap),
           onLog: (tag, summary) => {
             if (state.webrtcController) {
               state.webrtcController.logSystemNote(tag, summary);
@@ -3117,6 +3347,23 @@ async function startRealtimeWebRtcSession(mode = "camera") {
                 "rtp.final_snapshot",
                 `videoFramesSent=${snap.framesSent} videoBytesSent=${snap.bytesSent} · ${snap.perReportSummary}`
               );
+              const health = resTracker.summarize();
+              state.webrtcController.logSystemNote(
+                health.degraded ? "rtp.resolution_degraded" : "rtp.resolution_ok",
+                health.summary
+              );
+              if (health.degraded) {
+                // Honest disclosure: transcript from a degraded stream must not look as reliable as a 640px run.
+                const alertBox = el("clinical-alert-box");
+                if (alertBox) {
+                  alertBox.textContent = `Realtime quality notice: video was sent below 480px for ${Math.round(
+                    health.lowShare * 100
+                  )}% of this session (min ${health.minWidth}px; ${
+                    Object.keys(health.limits).join("/") || "unknown"
+                  }-limited). Live transcript may be incomplete — verify with the file-upload recognition path before handoff.`;
+                  alertBox.classList.remove("hidden");
+                }
+              }
             }
           })
           .catch(() => {});
@@ -3197,7 +3444,41 @@ async function startRealtimeWebRtcSession(mode = "camera") {
 
     const answerSdp = await sdpRes.text();
     const answerInfo = summarizeSdpMediaSections(answerSdp);
-    await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    let appliedAnswer = false;
+    if (stableProfileOn) {
+      const hinted = applyVideoBitrateHintsToSdp(answerSdp, STABLE_VIDEO_PROFILE);
+      if (hinted.bandwidthLines.length > 0) {
+        controller.logSystemNote(
+          "sdp.answer_bandwidth_cap",
+          `server video section declares ${hinted.bandwidthLines.join(" ")} (kept as-is)`
+        );
+      }
+      if (hinted.modified) {
+        try {
+          await pc.setRemoteDescription({ type: "answer", sdp: hinted.sdp });
+          appliedAnswer = true;
+          controller.logSystemNote(
+            "sdp.bitrate_hints",
+            `x-google start/min/max=${STABLE_VIDEO_PROFILE.startKbps}/${STABLE_VIDEO_PROFILE.minKbps}/${STABLE_VIDEO_PROFILE.maxKbps}kbps on PT ${hinted.payloadTypes.join(",")}`
+          );
+        } catch (err) {
+          controller.logSystemNote(
+            "sdp.bitrate_hints_rejected",
+            `${err?.message || "setRemoteDescription rejected hinted answer"} -> falling back to original answer`
+          );
+        }
+      }
+    }
+    if (!appliedAnswer) {
+      await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    }
+    if (stableProfileOn) {
+      const senderRes = await applyStableVideoSenderParameters(videoSender, STABLE_VIDEO_PROFILE);
+      controller.logSystemNote(
+        senderRes.ok ? "sender.stable_profile" : "sender.stable_profile_partial",
+        senderRes.summary
+      );
+    }
 
     const negotiatedVideoDir =
       videoTransceiver?.currentDirection || answerInfo.videoSection?.direction || "unknown";

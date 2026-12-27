@@ -22,6 +22,11 @@ import {
   collectMediaPipelineDiagnostics,
   readOutboundVideoStats,
   createOutboundFramesWatchdog,
+  applyVideoBitrateHintsToSdp,
+  applyStableVideoSenderParameters,
+  createResolutionHealthTracker,
+  isStableVideoProfileEnabled,
+  STABLE_VIDEO_PROFILE,
   LOOPBACK_SOURCES,
   LOOPBACK_DISCLAIMER_CDC,
   LOOPBACK_DISCLAIMER_LOCAL,
@@ -846,4 +851,114 @@ test("v1.4.7 Matrix D guardrails enforce 0 red flags on true negations, handwash
   );
   assert.equal(bpRes.redFlags.length, 0);
   assert.equal(bpRes.clinicalContext.length, 1);
+});
+
+// 21. v1.4.8 Stable 640px profile: remote-answer bitrate hints (pure SDP transform)
+test("v1.4.8 applyVideoBitrateHintsToSdp adds x-google bitrate hints to primary video codecs only and preserves audio/rtx", () => {
+  const answer = [
+    "v=0",
+    "m=audio 9 UDP/TLS/RTP/SAVPF 111",
+    "a=mid:0",
+    "a=rtpmap:111 opus/48000/2",
+    "a=fmtp:111 minptime=10;useinbandfec=1",
+    "m=video 9 UDP/TLS/RTP/SAVPF 96 97 102",
+    "a=mid:1",
+    "b=AS:500",
+    "a=rtpmap:96 VP8/90000",
+    "a=rtpmap:97 rtx/90000",
+    "a=fmtp:97 apt=96",
+    "a=rtpmap:102 H264/90000",
+    "a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f",
+    ""
+  ].join("\r\n");
+
+  const res = applyVideoBitrateHintsToSdp(answer, STABLE_VIDEO_PROFILE);
+  assert.equal(res.modified, true);
+  assert.deepEqual(res.payloadTypes, ["96/VP8", "102/H264"]);
+  assert.deepEqual(res.bandwidthLines, ["b=AS:500"]);
+  assert.match(res.sdp, /a=rtpmap:96 VP8\/90000\r\na=fmtp:96 x-google-start-bitrate=1200;x-google-min-bitrate=600;x-google-max-bitrate=2500/);
+  assert.match(res.sdp, /a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f;x-google-start-bitrate=1200/);
+  assert.match(res.sdp, /a=fmtp:97 apt=96\r\n/);
+  assert.match(res.sdp, /a=fmtp:111 minptime=10;useinbandfec=1\r\n/);
+  assert.ok(!/a=fmtp:111 .*x-google/.test(res.sdp));
+  assert.equal(summarizeSdpMediaSections(res.sdp).hasAudioFirstVideoSecond, true);
+
+  // idempotent + rejected video section untouched
+  assert.equal(applyVideoBitrateHintsToSdp(res.sdp).modified, false);
+  assert.equal(applyVideoBitrateHintsToSdp("v=0\r\nm=audio 9 X 111\r\nm=video 0 X 96\r\na=rtpmap:96 VP8/90000").modified, false);
+  assert.equal(applyVideoBitrateHintsToSdp("").modified, false);
+
+  assert.equal(isStableVideoProfileEnabled("?rtcStable=0"), false);
+  assert.equal(isStableVideoProfileEnabled("?foo=1"), true);
+});
+
+// 22. v1.4.8 sender pinned to full resolution with graceful degradationPreference fallback
+test("v1.4.8 applyStableVideoSenderParameters pins maxBitrate/scaleDown=1/maintain-resolution and falls back when degradationPreference unsupported", async () => {
+  const track = { id: "v", kind: "video", contentHint: "" };
+  const okSender = {
+    track,
+    _p: { encodings: [{ active: true }] },
+    getParameters() { return structuredClone(this._p); },
+    async setParameters(p) { this._p = p; }
+  };
+  const ok = await applyStableVideoSenderParameters(okSender);
+  assert.equal(ok.ok, true);
+  assert.equal(track.contentHint, "detail");
+  assert.equal(okSender._p.encodings[0].maxBitrate, 2_500_000);
+  assert.equal(okSender._p.encodings[0].scaleResolutionDownBy, 1);
+  assert.equal(okSender._p.degradationPreference, "maintain-resolution");
+
+  const legacySender = {
+    track: { id: "v2" },
+    _p: { encodings: [{}] },
+    getParameters() { return structuredClone(this._p); },
+    async setParameters(p) {
+      if ("degradationPreference" in p) throw Object.assign(new Error("unsupported"), { name: "InvalidModificationError" });
+      this._p = p;
+    }
+  };
+  const legacy = await applyStableVideoSenderParameters(legacySender);
+  assert.equal(legacy.ok, true);
+  assert.match(legacy.summary, /degradation=unsupported/);
+  assert.equal(legacySender._p.encodings[0].scaleResolutionDownBy, 1);
+
+  const none = await applyStableVideoSenderParameters(null);
+  assert.equal(none.ok, false);
+});
+
+// 23. v1.4.8 resolution health tracker flags 320x180 runs and watchdog feeds it
+test("v1.4.8 resolution health tracker reports degraded 320x180 sessions and stays clean for 640px sessions", async () => {
+  const bad = createResolutionHealthTracker();
+  [640, 320, 320, 320, 640].forEach((w) =>
+    bad.record({ frameWidth: w, frameHeight: w === 640 ? 360 : 180, qualityLimitationReason: w === 320 ? "bandwidth" : "none" })
+  );
+  const badSum = bad.summarize();
+  assert.equal(badSum.degraded, true);
+  assert.equal(badSum.minWidth, 320);
+  assert.equal(badSum.limits.bandwidth, 3);
+  assert.match(badSum.summary, /320x180:60%/);
+
+  const good = createResolutionHealthTracker();
+  for (let i = 0; i < 18; i++) good.record({ frameWidth: 640, frameHeight: 360, qualityLimitationReason: "none" });
+  assert.equal(good.summarize().degraded, false);
+  assert.equal(createResolutionHealthTracker().summarize().polls, 0);
+
+  const seen = [];
+  const wd = createOutboundFramesWatchdog({
+    pc: {
+      getTransceivers: () => [],
+      async getStats() {
+        return new Map([["v1", { id: "v1", type: "outbound-rtp", kind: "video", framesSent: 90, frameWidth: 640, frameHeight: 360 }]]);
+      }
+    },
+    sender: { track: { id: "t" } },
+    onSnapshot: (s) => seen.push(s.frameWidth),
+    setTimer: () => 1,
+    clearTimer: () => {},
+    setTick: () => 2,
+    clearTick: () => {}
+  });
+  await wd.pollOnce();
+  assert.deepEqual(seen, [640]);
+  wd.stop();
 });
